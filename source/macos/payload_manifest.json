@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "created_at": "2026-12-31 08:16:55",
+  "total_bytes": 364246563,
+  "files": {
+    "README.txt": {
+      "size": 5468,
+      "sha256": "ae76f72c0b74c4dfbca12bc023958c843d6583d724fd5fb5ec99170f399f03d7"
+    },
+    "tesla-autoinstall/apviz-models.tar.gz": {
+      "size": 17696682,
+      "sha256": "c23897c99c2e5b17f1629be571bd5882b2a87b77bb124128ab23f4d2394eb969"
+    },
+    "tesla-autoinstall/config": {
+      "size": 1431,
+      "sha256": "72d1db263103b96dbd8f99c5c660e0c48a28b7dc090ee4bdfa4086cfb8333c1b"
+    },
+    "tesla-autoinstall/core.tar.gz": {
+      "size": 165689714,
+      "sha256": "9edf3084333faaec8252bd2bacca85491d96b2bb4a9ff082988562c1bddac0e3"
+    },
+    "tesla-autoinstall/packs/dff5fb2195f23bb6e65d4187-c87b77f9.zip": {
+      "size": 164854265,
+      "sha256": "794feefccf77f755e871987468a241fa782e21058bb540c391f31c5855930f51"
+    },
+    "tesla-autoinstall/packs/dff5fb2195f23bb6e65d4187-c87b77f9.zip.sha256": {
+      "size": 64,
+      "sha256": "3ccff1ea100653f0a208bff2ff3d4bf659508836958441f949e8001ad3e9939f"
+    },
+    "tesla-autoinstall/pkgs/kaiser.wifihotspot-1.0.3.tpkg.tar.gz": {
+      "size": 1101754,
+      "sha256": "8613c1c47e4d4179e10d93fba8339d90baa0df4b0f096194bf8c8cfa266dd717"
+    },
+    "tesla-autoinstall/pkgs/root.cockpit-2.0.7.tpkg.tar.gz": {
+      "size": 65123,
+      "sha256": "2faa02ca4c8f95dd75f5e3f9f0236ab5bfcc9295fb1a2f8b0649680031145bb3"
+    },
+    "tesla-autoinstall/pkgs/sys.hud-1.2.1.tpkg.tar.gz": {
+      "size": 11381,
+      "sha256": "51780e376d5ebc8f266da03fc053b5672dc0c72083d259808d7789c9e77a2a0b"
+    },
+    "tesla-autoinstall/pkgs/tailscale.vpn-1.0.1.tpkg.tar.gz": {
+      "size": 10232899,
+      "sha256": "8f7eeb9d5f0bb4b7898ac506e3ba83bb5fff57099acb387e9f72a3d7d19a688b"
+    },
+    "tesla-autoinstall/pkgs/tesla.toolbox-1.2.2.tpkg.tar.gz": {
+      "size": 135944,
+      "sha256": "db9e13d3ffae1c7a1144433f6ef97794275348e5f5ec97923b86bdd164e425ab"
+    },
+    "tesla-autoinstall/pkgs/zerotier.one-2.1.2.tpkg.tar.gz": {
+      "size": 4439357,
+      "sha256": "9a6ab5ea42194c73586acd64ff53aa4e48e9aee30af907c174be14f0113bac88"
+    },
+    "tesla-autoinstall/run.sh": {
+      "size": 12481,
+      "sha256": "1df46d781a68d580f9137ef6c80d04d2b4884a38d9eb6016dde036d47cfc2c2f"
+    }
+  }
+}

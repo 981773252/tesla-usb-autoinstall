@@ -1,0 +1,18 @@
+lvm/ 目录下的第三方文件与许可说明
+=====================================
+
+1) base_128m.img.gz
+   Tesla 2026.26.300.12（INFOZ / lvm2 2.03.31）LVM2 PV 触发布局基底镜像（128MiB，B_66030，
+   cmd->filter 偏移 0x66030）。来自：
+     - Bruce-Ming/tesla-infoz-usb-lvm-root（MIT License）
+     - 上游研究：rapRabbit/esp32-lvm-gadget
+   仅用于触发车机 udev 规则 69-dm-lvm.rules → lvm pvscan 的离线 root 路径（本工具仅替换 LBA 0 的
+   512 字节 loader 并追加 agent 与离线负载）。
+
+2) pb/install.sh、pb/pb_bundle.tar.gz、pb/pb_bundle.tar.gz.sig
+   PlaidBox v2.9.9 官方离线安装器与签名包，来自 PlaidBox（https://github.com/jiahao2333/PlaidBox），
+   AGPL-3.0，版权归原作者所有。本工具遵循 Bruce-Ming/tesla-infoz-usb-lvm-root 的做法，仅把
+   install.sh 里的在线下载两行替换为读取本地离线文件，保留其全部安装逻辑与 ECDSA P-256 验签。
+
+仅限用于本人合法所有或已获得明确书面授权的车辆进行安全研究与技术学习；不得用于商业用途或
+任何未经授权的车辆/设备。完整免责声明与许可见各上游仓库。
