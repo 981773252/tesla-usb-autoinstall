@@ -49,6 +49,14 @@ CAR=auto; INCLUDE_GROK=0; INCLUDE_SR=0
 INCLUDE_MODELS=1; INCLUDE_ALLPLAY=1; INCLUDE_STORE=1
 [ -f "$D/config" ] && . "$D/config"
 
+# AllPlay 部署包：300.12 用专用构建（Build ID 不同），其余用 200.11 构建
+allplay_tar(){
+  case "$(cat /etc/customer-version 2>/dev/null)" in
+    *300.12*) [ -f /var/car-menu/allplay-tesla-deploy-300.12.tar.gz ] && { echo /var/car-menu/allplay-tesla-deploy-300.12.tar.gz; return; } ;;
+  esac
+  echo /var/car-menu/allplay-tesla-deploy.tar.gz
+}
+
 # FSD 控制权（fsdcontrol）已从本工具移除：该补丁会导致 AP 无法使用。
 # 旧版装过的车机这里自动回退为原厂字节，并从功能清单里去掉。
 if { [ -f "$FEATS" ] && grep -qw fsdcontrol "$FEATS" 2>/dev/null; } || [ -f "$S/feat-fsdcontrol.done" ]; then
@@ -104,6 +112,19 @@ to_models(){
 
 log "===== usb-autoinstall 触发 $(date) ====="
 log "固件 $(cat /etc/customer-version 2>/dev/null) 平台 $(cat /etc/product-platform 2>/dev/null) 车型 $(cat /var/etc/modeltype 2>/dev/null)"
+
+# ---------- U 盘负载更新：自动释放新 core、重试失败功能、更新 AllPlay ----------
+CORE_SIG=$( { cksum "$D/core.tar.gz" 2>/dev/null || wc -c < "$D/core.tar.gz" 2>/dev/null; } | awk '{print $1":"$2}' )
+[ -n "$CORE_SIG" ] || CORE_SIG=none
+if [ "$(cat "$S/core.sig" 2>/dev/null)" != "$CORE_SIG" ]; then
+  if [ -f "$S/core.sig" ] || [ -f "$S/installed.done" ]; then
+    log ">>> 检测到 U 盘负载更新 → 重新释放 core、重试失败功能、更新 AllPlay"
+    tar -xzf "$D/core.tar.gz" -C / >> "$LOG" 2>&1 && log "  core 更新 ok" || log "  !! core 更新失败"
+    chmod 755 /home/tesla/*.sh /home/tesla/patches/* 2>/dev/null || true
+    rm -f "$S"/feat-*.fail "$S/03_features.done" "$S/05_allplay.done" "$S/07_persist.done" "$S/installed.done"
+  fi
+  echo "$CORE_SIG" > "$S/core.sig" 2>/dev/null || true
+fi
 
 # ---------- 已全部装完 → 只恢复 ----------
 if [ -f "$S/installed.done" ]; then
@@ -259,15 +280,17 @@ fi
 # ---------- 05 AllPlay 无线 CarPlay ----------
 if [ "$INCLUDE_ALLPLAY" = 1 ] && [ ! -f "$S/05_allplay.done" ]; then
   log ">>> [05] AllPlay 无线 CarPlay"
-  if [ -f /var/car-menu/allplay-tesla-deploy.tar.gz ]; then
+  APT=$(allplay_tar)
+  if [ -f "$APT" ]; then
+    log "  AllPlay 部署包：$(basename "$APT")"
     mkdir -p /sys/fs/cgroup/memory/allplay
     echo 2147483648 > /sys/fs/cgroup/memory/allplay/memory.memsw.limit_in_bytes 2>/dev/null
     echo 2147483648 > /sys/fs/cgroup/memory/allplay/memory.limit_in_bytes 2>/dev/null
     echo $$ > /sys/fs/cgroup/memory/allplay/cgroup.procs 2>/dev/null
-    ( cd /tmp && tar xzf /var/car-menu/allplay-tesla-deploy.tar.gz && sh /tmp/allplay-tesla/restart_media.sh ) 2>&1 | tail -5
-    log "  AllPlay 进程：$(pgrep -f carplay-supervisor >/dev/null 2>&1 && echo 运行中 || echo 未运行)"
+    ( cd /tmp && tar xzf "$APT" && sh /tmp/allplay-tesla/restart_media.sh ) 2>&1 | tail -5
+    log "  AllPlay 进程：$(pgrep -f allplay-rootd >/dev/null 2>&1 && echo 运行中 || echo 未运行)"
   else
-    log "  !! 缺少 allplay 部署包"
+    log "  !! 缺少 allplay 部署包 ($APT)"
   fi
   touch "$S/05_allplay.done"
 fi
