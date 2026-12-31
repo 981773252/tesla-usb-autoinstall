@@ -280,6 +280,12 @@ Tesla-USB-Maker-macOS/     ← macOS 用这个
 
 如果旧版做的 U 盘插上没反应：插回电脑点「校验 U 盘镜像」看有没有 `L` 标记 / 状态；然后**用新版工具重新制作一次**（旧 U 盘里的旧 agent 不会自己更新）。
 
+**Q15：车机已经触发（`L` 标记 / 状态扇区有记录），但功能没装上，日志里报 `can't create /var/tmp/usb-install.lock: nonexistent directory`？**
+
+部分车机（2026.26.300.12）根文件系统里**没有 `/var/tmp` 目录**。旧版 `run.sh` 第 19 行直接 `exec 9>/var/tmp/usb-install.lock`，创建锁文件失败，`run.sh` 当场退出（stage2 报错），后面的商店/功能补丁一个都没跑（PlaidBox 本身已由 stage1 装好）。
+
+现已修复：`run.sh` 优先用 `/var/tmp`，缺失或不可写时自动回退到 `/tmp`，日志软链同样回退；车机没装 `flock` 时跳过互斥而不阻塞安装。**用最新工具重新制作 U 盘即可**（`run.sh` 在 U 盘负载里，旧 U 盘不会自动更新）；已触发过的车再插新 U 盘会从 stage1 跳过、stage2 从断点继续装功能。
+
 ---
 
 ## 九、仓库结构
