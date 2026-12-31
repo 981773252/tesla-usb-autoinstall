@@ -233,33 +233,76 @@ def _eject(device: dict):
     return False, "当前系统不支持自动弹出，请手动推出 U 盘"
 
 
+def _stage_copy_tree(src: Path, dst: Path) -> None:
+    """把目录复制进暂存区（macOS 优先用 APFS clonefile：瞬间完成、不多占空间）。"""
+    if platform.system() == "Darwin":
+        try:
+            proc = subprocess.run(["cp", "-Rc", str(src), str(dst)], capture_output=True, timeout=180)
+            if proc.returncode == 0 and dst.exists():
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst)
+
+
 def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
-    progress_file = workdir / "progress.jsonl"
-    result_file = workdir / "result.json"
-    backup_file = workdir / "original_sector.bin"
+    # workdir = 工具目录下 backups/<job_id>，用来持久保存原扇区备份；
+    # 真正交给提权 helper 的工作目录 / 输入文件在 macOS 上会先暂存到 /private/tmp：
+    # 提权出来的 root 进程受 TCC 限制读不到「桌面 / 文稿 / 下载」里的文件
+    # （否则报错 python3: can't open file '.../helper.py': [Errno 1] Operation not permitted）。
+    persist_dir = workdir
+    stage_dir = None
+    if platform.system() == "Darwin":
+        stage_dir = Path(tempfile.mkdtemp(prefix=f"tesla-make-{job_id}-", dir="/private/tmp"))
+        priv_work = stage_dir / "work"
+        priv_work.mkdir(parents=True, exist_ok=True)
+    else:
+        priv_work = persist_dir
+    progress_file = priv_work / "progress.jsonl"
+    result_file = priv_work / "result.json"
+    backup_file = priv_work / "original_sector.bin"
     stop_event = threading.Event()
     tailer = threading.Thread(target=_tail_progress, args=(progress_file, stop_event), daemon=True)
     tailer.start()
     try:
         if mode == "lvm":
+            if stage_dir is not None:
+                payload_arg = stage_dir / "payload"
+                base_arg = stage_dir / "base_128m.img.gz"
+                pb_arg = stage_dir / "pb"
+                _stage_copy_tree(PAYLOAD_DIR, payload_arg)
+                shutil.copyfile(LVM_BASE_GZ, base_arg)
+                _stage_copy_tree(LVM_PB_DIR, pb_arg)
+            else:
+                payload_arg, base_arg, pb_arg = PAYLOAD_DIR, LVM_BASE_GZ, LVM_PB_DIR
             args = [
                 "make-lvm",
                 "--device", str(device.get("node") or ""),
-                "--base", str(LVM_BASE_GZ),
-                "--pb-dir", str(LVM_PB_DIR),
-                "--payload-dir", str(PAYLOAD_DIR),
-                "--work-dir", str(workdir),
+                "--base", str(base_arg),
+                "--pb-dir", str(pb_arg),
+                "--payload-dir", str(payload_arg),
+                "--work-dir", str(priv_work),
                 "--confirm-phrase", CONFIRM_PHRASE,
                 "--progress-file", str(progress_file),
                 "--result-file", str(result_file),
             ]
         else:
+            if stage_dir is not None:
+                payload_arg = stage_dir / "payload"
+                manifest_arg = stage_dir / "payload_manifest.json"
+                n2_arg = stage_dir / "n2_payload.bin"
+                _stage_copy_tree(PAYLOAD_DIR, payload_arg)
+                shutil.copyfile(MANIFEST_PATH, manifest_arg)
+                shutil.copyfile(N2_PAYLOAD, n2_arg)
+            else:
+                payload_arg, manifest_arg, n2_arg = PAYLOAD_DIR, MANIFEST_PATH, N2_PAYLOAD
             args = [
                 "make",
                 "--device", str(device.get("node") or ""),
-                "--payload-dir", str(PAYLOAD_DIR),
-                "--manifest", str(MANIFEST_PATH),
-                "--payload-file", str(N2_PAYLOAD),
+                "--payload-dir", str(payload_arg),
+                "--manifest", str(manifest_arg),
+                "--payload-file", str(n2_arg),
                 "--backup-file", str(backup_file),
                 "--confirm-phrase", CONFIRM_PHRASE,
                 "--progress-file", str(progress_file),
@@ -283,6 +326,16 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
                 result = None
         if result is None:
             result = {"ok": False, "error": message or f"helper 未返回结果（退出码 {rc}）"}
+        if stage_dir is not None and result.get("ok"):
+            # 暂存区会被清理，把原扇区备份（N-2 恢复用）和结果搬回工具目录 backups/<job_id>/
+            try:
+                if backup_file.is_file():
+                    shutil.copyfile(backup_file, persist_dir / "original_sector.bin")
+                    result["backup_file"] = f"backups/{job_id}/original_sector.bin"
+                (persist_dir / "result.json").write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError as exc:
+                _append_log(f"保存备份文件失败：{exc}")
         if result.get("ok"):
             # 制作完成后保持挂载，由界面提供“弹出”按钮；这里记录成功
             with JOB_LOCK:
@@ -308,6 +361,8 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
     finally:
         stop_event.set()
         tailer.join(timeout=2)
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def start_make(device_id: str, mode: str = "n2"):

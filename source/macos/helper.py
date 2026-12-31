@@ -1350,6 +1350,50 @@ def _write_result(result_file: str, result: dict) -> None:
         pass
 
 
+def _chown_tree(path: Path, uid: int, gid: int) -> None:
+    """把 root 在暂存区创建的文件归还给普通用户，便于上层清理 /private/tmp 暂存目录。"""
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        return
+    if path.is_dir() and not path.is_symlink():
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                try:
+                    os.chown(os.path.join(root, name), uid, gid)
+                except OSError:
+                    pass
+
+
+def _release_ownership(args) -> None:
+    """以 root 运行结束后，把结果 / 进度 / 备份 / 工作目录的所有权交还给创建它们的普通用户。"""
+    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
+    work = getattr(args, "work_dir", "") or ""
+    if work:
+        p = Path(work)
+        try:
+            st = p.stat()
+            uid, gid = st.st_uid, st.st_gid
+            if uid == 0:  # 工作目录本身是 root 建的，就按它的上级目录属主交还
+                pst = p.parent.stat()
+                uid, gid = pst.st_uid, pst.st_gid
+            _chown_tree(p, uid, gid)
+        except OSError:
+            pass
+    for name in ("result_file", "progress_file", "backup_file"):
+        val = getattr(args, name, "") or ""
+        if not val:
+            continue
+        p = Path(val)
+        try:
+            st = p.parent.stat()
+            if p.exists() or p.is_symlink():
+                os.chown(p, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Tesla USB Root privileged helper")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1435,6 +1479,7 @@ def main(argv=None) -> int:
     except Exception as exc:  # noqa: BLE001 - 任何异常都要落到 result 文件里
         result = {"ok": False, "op": args.command, "stage": "exception", "error": f"内部错误：{exc}"}
     _write_result(args.result_file, result)
+    _release_ownership(args)
     try:
         print(json.dumps({"ok": bool(result.get("ok"))}, ensure_ascii=False))
     except Exception:  # noqa: BLE001 - 以隐藏窗口启动时 stdout 可能不可用

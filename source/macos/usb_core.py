@@ -707,6 +707,22 @@ def run_privileged_helper(args: list[str], timeout: int = 300):
         return _run_windows_elevated(base, timeout)
 
     if sysname == "Darwin":
+        # macOS 的 TCC 隐私保护会阻止通过 osascript 提权出来的 root 进程读取「桌面 / 文稿 / 下载」等
+        # 受保护目录里的脚本（报错：python3: can't open file '.../helper.py': [Errno 1] Operation not permitted）。
+        # 所以先把 helper.py 复制到 /private/tmp（不受 TCC 保护）再以管理员身份执行。
+        stage_dir = None
+        helper_path = HELPER_PATH
+        try:
+            stage_dir = tempfile.mkdtemp(prefix="tesla-helper-", dir="/private/tmp")
+            helper_path = Path(stage_dir) / "helper.py"
+            shutil.copyfile(HELPER_PATH, helper_path)
+            os.chmod(helper_path, 0o755)
+        except OSError:
+            if stage_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_dir = None
+            helper_path = HELPER_PATH
+        base = [sys.executable, str(helper_path), *args]
         cmdline = " ".join(shlex.quote(a) for a in base)
         escaped = cmdline.replace("\\", "\\\\").replace('"', '\\"')
         # 管理授权弹窗默认超时只有约 2 分钟，这里显式放宽（格式+拷贝+写入校验可能数分钟）
@@ -717,6 +733,9 @@ def run_privileged_helper(args: list[str], timeout: int = 300):
             proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout + 30)
         except subprocess.TimeoutExpired:
             return 1, "请求管理员授权超时"
+        finally:
+            if stage_dir:
+                shutil.rmtree(stage_dir, ignore_errors=True)
         if proc.returncode == 0:
             return 0, (proc.stdout or "").strip()
         err = (proc.stderr or proc.stdout or "").strip()
