@@ -100,7 +100,7 @@ Tesla-USB-Maker-macOS/     ← macOS 用这个
 
 ### B. 新固件 2026.26.300.12（LVM 触发方式）
 
-> 这是新加的功能栏：**同一支普通 U 盘**，整盘写成「伪造 LVM2 PV 触发镜像」，车机 udev 自动以 root 调 `lvm pvscan` 时执行 U 盘上的引导脚本 → **先离线安装官方签名的 PlaidBox v2.9.9**，**再自动装上「旧固件那套」全部功能**（FSD 控制权 / 自定义车模 / SR / AllPlay / 补丁 / 6 个应用包 / 图标同步）。
+> 这是新加的功能栏：**同一支普通 U 盘**，整盘写成「伪造 LVM2 PV 触发镜像」，车机 udev 自动以 root 调 `lvm pvscan` 时执行 U 盘上的引导脚本 → **先离线安装官方签名的 PlaidBox v2.9.9**，**再自动装上「旧固件那套」全部功能**（自定义车模 / SR / AllPlay / 补丁 / 6 个应用包 / 图标同步）。
 > 原理与基底镜像来自开源研究 [Bruce-Ming/tesla-infoz-usb-lvm-root](https://github.com/Bruce-Ming/tesla-infoz-usb-lvm-root)（MIT）与 [rapRabbit/esp32-lvm-gadget](https://github.com/rapRabbit/esp32-lvm-gadget)，PlaidBox 离线安装器来自 [PlaidBox](https://github.com/jiahao2333/PlaidBox)（AGPL-3.0），详见工具目录里 `lvm/NOTICE.txt`。
 
 ![300.12 LVM 全过程](docs/images/flow-lvm.png)
@@ -158,7 +158,7 @@ Tesla-USB-Maker-macOS/     ← macOS 用这个
 | --- | --- | --- |
 | ① | **插上 LVM U 盘，保持插着** | **不用拔出！** 车机识别到 U 盘上的伪造 LVM2 PV 元数据，udev 自动以 root 调 `lvm pvscan` 时执行 U 盘 LBA 0 的引导脚本 |
 | ② | **约 1~2 分钟：离线装 PlaidBox** | 屏幕弹出 **PlaidBox 安装进度**：引导脚本从 U 盘取出官方离线包（v2.9.9，ECDSA P-256 验签）离线安装，不联网 |
-| ③ | **自动装全部功能，约 3~6 分钟** | 装完 PlaidBox 后自动执行全部功能安装（FSD 控制权 / 车模 / SR / AllPlay / 补丁 / 6 个应用包 / 图标同步）；期间**黑屏 / 重启几次都正常**，不要拔 U 盘、不要开车 |
+| ③ | **自动装全部功能，约 3~6 分钟** | 装完 PlaidBox 后自动执行全部功能安装（车模 / SR / AllPlay / 补丁 / 6 个应用包 / 图标同步）；期间**黑屏 / 重启几次都正常**，不要拔 U 盘、不要开车 |
 | ④ | **回到桌面、图标出现即装完** | 此时可以拔下 U 盘 |
 
 **怎么看装没装成功？**
@@ -188,13 +188,14 @@ Tesla-USB-Maker-macOS/     ← macOS 用这个
 - **PlaidBox 商店**启用 + 开机自启，以及 6 个离线应用包：
   顶栏胶囊 `sys.hud`、工具箱 `tesla.toolbox`、**Tailscale**、**ZeroTier**、**Root Cockpit**、**车机 WiFi 热点**
   （300.12 LVM 方式会先用 U 盘里的**官方签名离线包 v2.9.9** 把 PlaidBox 装好，再装这些）
-- **功能补丁**：自动换挡、智能召唤 1000m、车侧实时摄像头 + 远程哨兵直播、哨兵模式、行车观影、喇叭音效、AI 远光灯、**FSD 控制权**
+- **功能补丁**：自动换挡、智能召唤 1000m、车侧实时摄像头 + 远程哨兵直播、哨兵模式、行车观影、喇叭音效、AI 远光灯
   （按固件 `2026.26.200.11` 逐点校验，不匹配会自动跳过，不会刷坏车机；300.12 上不匹配的同样自动跳过）
 - **车辆模型管理器 + 自定义车模**（F1 SF-26 等）+ 解除 P 档切换限制 + **换档锁定自定义车模**
 - **AllPlay 无线 CarPlay**（重启后自动恢复）
 - 侧载图标同步，防止图标消失
 - **SR 显示增强**补丁产物也随盘安装，默认「自定义车模」生效（两者二选一）；想切到 SR：把 U 盘里 `tesla-autoinstall/config` 的 `INCLUDE_SR=1`，再插一次 U 盘即可切换
 - 不含 Grok（依赖个人 Mac 后端，已默认移除）
+- **不含 FSD 控制权补丁**：实测会导致 AP 无法使用，已从工具移除；旧版装过该补丁的车机，插入本 U 盘会自动回退为原厂字节
 
 ---
 

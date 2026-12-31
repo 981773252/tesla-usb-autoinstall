@@ -1018,7 +1018,7 @@ $PAGE_HTML = @'
           <div class="warnbox">
             适配 <b>2026.26.300.12（INFOZ，lvm2 2.03.31 / B_66030）</b>：把 U 盘<b>整盘重写</b>为 LVM2 PV 触发镜像（无分区表）：<br>
             ① 前 128MB 伪造 LVM2 PV 元数据（车机 udev 自动以 root 调 pvscan 时触发并执行 U 盘上的引导脚本）；<br>
-            ② 引导脚本 → root 代理 → <b>先离线安装 PlaidBox v2.9.9（官方 ECDSA 签名校验）</b>，再<b>自动装全部功能</b>（FSD 控制权 / 自定义车模 / SR / AllPlay / 补丁 / 6 个应用包，即旧固件那套负载）；<br>
+            ② 引导脚本 → root 代理 → <b>先离线安装 PlaidBox v2.9.9（官方 ECDSA 签名校验）</b>，再<b>自动装全部功能</b>（自定义车模 / SR / AllPlay / 补丁 / 6 个应用包，即旧固件那套负载）；<br>
             ③ 制作约 1~3 分钟，U 盘需要 ≥ 约 <span id="lvmNeed">…</span> 空间，U 盘原有分区和文件<b>全部消失</b>。
           </div>
           <label class="check" id="lvmConfirmWrap">
@@ -1050,7 +1050,7 @@ $PAGE_HTML = @'
         <h2>会装进别人车机的内容</h2>
         <ul class="payload-list">
           <li><span class="dot">✓</span><span>PlaidBox 商店启用 + 开机自启，6 个离线应用包：<b>顶栏胶囊 sys.hud</b>、<b>工具箱 tesla.toolbox</b>、<b>Tailscale</b>、<b>ZeroTier</b>、<b>Root Cockpit</b>、<b>车机 WiFi 热点</b></span></li>
-          <li><span class="dot">✓</span><span>功能补丁：<b>自动换挡</b>、<b>智能召唤 1000m</b>、<b>车侧实时摄像头 + 远程哨兵直播</b>、<b>哨兵模式</b>、<b>行车观影</b>、<b>喇叭音效</b>、<b>AI 远光灯</b>、<b>FSD 控制权</b>（按 2026.26.200.11 字节逐点校验，不匹配自动跳过）</span></li>
+          <li><span class="dot">✓</span><span>功能补丁：<b>自动换挡</b>、<b>智能召唤 1000m</b>、<b>车侧实时摄像头 + 远程哨兵直播</b>、<b>哨兵模式</b>、<b>行车观影</b>、<b>喇叭音效</b>、<b>AI 远光灯</b>（按 2026.26.200.11 字节逐点校验，不匹配自动跳过）</span></li>
           <li><span class="dot">✓</span><span><b>车辆模型管理器 + F1 SF-26 等自定义车模</b> + 解除 P 档切换限制 + <b>换档锁定自定义车模</b></span></li>
           <li><span class="dot">✓</span><span><b>AllPlay 无线 CarPlay</b>（重启后自动恢复）</span></li>
           <li><span class="dot">✓</span><span>侧载图标同步，防止图标消失；装完后每次车机重启插拔 U 盘即可离线恢复全部功能</span></li>

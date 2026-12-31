@@ -1,19 +1,19 @@
 {
   "version": 1,
-  "created_at": "2026-12-31 08:16:55",
-  "total_bytes": 364246563,
+  "created_at": "2026-12-31 09:12:04",
+  "total_bytes": 364247370,
   "files": {
     "README.txt": {
-      "size": 5468,
-      "sha256": "ae76f72c0b74c4dfbca12bc023958c843d6583d724fd5fb5ec99170f399f03d7"
+      "size": 5531,
+      "sha256": "03114b268cb488b5c1b000b1352743a6a5429bb80e398b762eaa72cba80f3bda"
     },
     "tesla-autoinstall/apviz-models.tar.gz": {
       "size": 17696682,
       "sha256": "c23897c99c2e5b17f1629be571bd5882b2a87b77bb124128ab23f4d2394eb969"
     },
     "tesla-autoinstall/config": {
-      "size": 1431,
-      "sha256": "72d1db263103b96dbd8f99c5c660e0c48a28b7dc090ee4bdfa4086cfb8333c1b"
+      "size": 1524,
+      "sha256": "8dbf8064bcf9048618ee67c8424254478947ce338dc8e481caee59a8817c28db"
     },
     "tesla-autoinstall/core.tar.gz": {
       "size": 165689714,
@@ -52,8 +52,8 @@
       "sha256": "9a6ab5ea42194c73586acd64ff53aa4e48e9aee30af907c174be14f0113bac88"
     },
     "tesla-autoinstall/run.sh": {
-      "size": 12481,
-      "sha256": "1df46d781a68d580f9137ef6c80d04d2b4884a38d9eb6016dde036d47cfc2c2f"
+      "size": 13132,
+      "sha256": "cbfd3db3bf468f2ee29aa3dc9a9882421aabe191ef6b56e8cc9727726cf9e774"
     }
   }
 }
