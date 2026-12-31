@@ -402,7 +402,8 @@ def start_make(device_id: str, mode: str = "n2"):
 
 def inspect_lvm(device: dict) -> dict:
     """读取车机回写到 U 盘的 LVM 模式安装结果（状态扇区 + 日志），只读。"""
-    tmpdir = Path(tempfile.mkdtemp(prefix="tesla-inspect-"))
+    # 放在 /private/tmp（不受 TCC 保护），避免提权后的 root 进程读写 $TMPDIR 受限
+    tmpdir = Path(tempfile.mkdtemp(prefix="tesla-inspect-", dir="/private/tmp"))
     result_file = tmpdir / "inspect.json"
     args = ["inspect-lvm", "--device", str(device.get("node") or ""), "--result-file", str(result_file)]
     try:
@@ -422,7 +423,8 @@ def inspect_lvm(device: dict) -> dict:
 
 def verify_lvm(device: dict) -> dict:
     """只读校验 U 盘上的 300.12 LVM 镜像（PV 元数据 / loader / agent / 负载 / 车机执行记录）。"""
-    tmpdir = Path(tempfile.mkdtemp(prefix="tesla-verify-"))
+    # 放在 /private/tmp（不受 TCC 保护），避免提权后的 root 进程读写 $TMPDIR 受限
+    tmpdir = Path(tempfile.mkdtemp(prefix="tesla-verify-", dir="/private/tmp"))
     result_file = tmpdir / "verify.json"
     args = ["verify-lvm", "--device", str(device.get("node") or ""), "--result-file", str(result_file)]
     try:

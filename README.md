@@ -256,6 +256,11 @@ Tesla-USB-Maker-macOS/     ← macOS 用这个
 **Q11：300.12 栏插上车机多久有反应？要像旧固件那样插拔吗？**
 **不用插拔**：插上保持插着就会在 1~2 分钟内自动开始（屏幕先弹 PlaidBox 安装进度，然后自动装功能）。只有旧固件 N-2 栏才需要「插 5 秒 → 拔出 → 插回」。
 
+**Q12：macOS 报错 `can't open file '.../Downloads/Tesla-USB-Maker-macOS/helper.py': [Errno 1] Operation not permitted`？**
+这是 macOS 的隐私保护（TCC）：通过管理员授权弹窗提权出来的 root 进程，默认读不到放在「**下载 / 桌面 / 文稿**」里的脚本。
+- **最新版工具已自动处理**：提权脚本与制作所需的资产会先暂存到 `/private/tmp` 再执行，放在「下载」里也能正常制作；看到这个报错说明用的是旧版 zip，请重新下载 Releases 里的最新版。
+- **临时绕过**：把整个工具文件夹从「下载 / 桌面 / 文稿」移到主目录下（例如 `~/tesla-usb-maker`），再双击启动即可。
+
 ---
 
 ## 九、仓库结构

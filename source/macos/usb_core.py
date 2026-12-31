@@ -723,7 +723,8 @@ def run_privileged_helper(args: list[str], timeout: int = 300):
             stage_dir = None
             helper_path = HELPER_PATH
         base = [sys.executable, str(helper_path), *args]
-        cmdline = " ".join(shlex.quote(a) for a in base)
+        # 先切到 /private/tmp：避免提权后的 root 进程的工作目录还停在「下载 / 桌面」等受 TCC 保护的目录
+        cmdline = "cd /private/tmp && " + " ".join(shlex.quote(a) for a in base)
         escaped = cmdline.replace("\\", "\\\\").replace('"', '\\"')
         # 管理授权弹窗默认超时只有约 2 分钟，这里显式放宽（格式+拷贝+写入校验可能数分钟）
         script = (f'with timeout of {int(timeout) + 30} seconds\n'
@@ -741,6 +742,10 @@ def run_privileged_helper(args: list[str], timeout: int = 300):
         err = (proc.stderr or proc.stdout or "").strip()
         if "User canceled" in err or "(-128)" in err:
             return 1, "已取消管理员授权"
+        if "Operation not permitted" in err and "helper.py" in err:
+            return 1, ("macOS 隐私保护（TCC）阻止了管理员进程读取工具目录里的脚本。"
+                       "请把整个工具文件夹移出「下载 / 桌面 / 文稿」（例如放到 ~/tesla-usb-maker）后重新打开；"
+                       "或确认已使用最新版工具（新版会自动把脚本暂存到 /private/tmp）。原始错误：" + err)
         return 1, err or "管理员授权失败"
 
     if sysname == "Linux" and shutil.which("pkexec"):
