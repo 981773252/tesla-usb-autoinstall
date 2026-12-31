@@ -325,13 +325,10 @@ D="$0"
 [ -b "$D" ] || D=/dev/sda
 export D
 printf L | dd of="$D" bs=512 seek=131329 conv=notrunc,sync,fsync 2>/dev/null
-F=/tmp/.tlvm$$.sh
-dd if="$D" bs=512 skip=131072 count=16 2>/dev/null|head -c @AGENT_BYTES@ > "$F"||exit 0
-[ -s "$F" ]||exit 0
 if [ -x /usr/bin/setsid ];then
-  /usr/bin/setsid /bin/sh "$F" </dev/null >/dev/null 2>&1&
+  ( dd if="$D" bs=512 skip=131072 count=16 2>/dev/null|head -c @AGENT_BYTES@|/usr/bin/setsid /bin/sh ) </dev/null >/dev/null 2>&1&
 else
-  /bin/sh "$F" </dev/null >/dev/null 2>&1&
+  ( dd if="$D" bs=512 skip=131072 count=16 2>/dev/null|head -c @AGENT_BYTES@|/bin/sh ) </dev/null >/dev/null 2>&1&
 fi
 exit 0
 '@
@@ -364,6 +361,22 @@ T=/tmp/tesla-lvm-pb
   echo "platform=$(cat /etc/product-platform 2>/dev/null)"
 } >> "$LOG"
 
+# Save progress: status sector (LBA @STATUS_LBA@) + log (LBA @LOG_LBA@) on the USB
+put_status() {
+  rc=$1; s1=$2; s2=$3; st=$4
+  {
+    echo "TESLA_LVM_USB_RESULT rc=$rc stage1=$s1 stage2=$s2 stage=$st"
+    echo "time=$(date 2>/dev/null)"
+    echo "D=$D"
+    id 2>&1
+    echo "firmware=$(cat /etc/customer-version 2>/dev/null)"
+    tail -n 12 "$LOG" 2>/dev/null
+  } > /tmp/.tesla_lvm_status 2>/dev/null
+  dd if=/tmp/.tesla_lvm_status of="$D" bs=512 seek=$STATUS_LBA conv=notrunc,sync,fsync 2>/dev/null
+  head -c @LOG_MAX@ "$LOG" 2>/dev/null | dd of="$D" bs=512 seek=$LOG_LBA conv=notrunc,sync,fsync 2>/dev/null
+  sync
+}
+
 # Make sure D is our USB (agent marker at LBA @AGENT_LBA@); otherwise scan /dev/sd?
 if ! dd if="$D" bs=512 skip=@AGENT_LBA@ count=1 2>/dev/null | grep -q "TESLA-LVM-USB-AGENT"; then
   for cand in /dev/sd?; do
@@ -376,33 +389,50 @@ if ! dd if="$D" bs=512 skip=@AGENT_LBA@ count=1 2>/dev/null | grep -q "TESLA-LVM
 fi
 echo "D_resolved=$D" >> "$LOG"
 
-rm -rf "$T" "$T/payload.tar"
-mkdir -p "$T"
-SECT=$(( (PAYLOAD_BYTES + 511) / 512 ))
-dd if="$D" bs=512 skip=$PAYLOAD_LBA count=$SECT 2>/dev/null | head -c "$PAYLOAD_BYTES" > "$T/payload.tar"
+# Read the payload tar straight from the USB (1MiB blocks, no 365MB temp copy)
+SKIP_MB=$(( PAYLOAD_LBA / 2048 ))
+BLK=$(( (PAYLOAD_BYTES + 1048575) / 1048576 ))
+read_payload() { dd if="$D" bs=1048576 skip=$SKIP_MB count=$BLK 2>/dev/null | head -c "$PAYLOAD_BYTES"; }
 
-# stage1: offline PlaidBox install (official ECDSA P-256 bundle); skip if already installed
+put_status 99 pending pending agent-start
+
+# stage1: PlaidBox (already installed -> quick reactivate popup; else offline official install)
 CTL=/opt/games/usr/appstore/bin/appstore-ctl.sh
+HOOK=/opt/games/usr/appstore/bin/plaidbox-boot-hook.sh
 rc1=0
-if [ -f "$T/payload.tar" ]; then
-  tar -xf "$T/payload.tar" -C "$T" install.sh bundle.tar.gz bundle.tar.gz.sig >> "$LOG" 2>&1
-fi
-if [ ! -f "$CTL" ] && [ -f "$T/install.sh" ]; then
-  echo "--- stage1: offline PlaidBox install ---" >> "$LOG"
-  ( cd "$T" && PLAIDBOX_OFFLINE_DIR="$T" PLAIDBOX_NO_CF_PREFER=1 /bin/bash "$T/install.sh" --popup ) >> "$LOG" 2>&1
-  rc1=$?
-  echo "stage1 rc=$rc1" >> "$LOG"
+if [ -f "$CTL" ]; then
+  echo "--- stage1 skipped (PlaidBox already installed) ---" >> "$LOG"
+  if [ -f "$HOOK" ]; then
+    echo "--- stage1: reactivate PlaidBox popup ---" >> "$LOG"
+    /bin/bash "$HOOK" --popup >> "$LOG" 2>&1
+    echo "boot-hook rc=$?" >> "$LOG"
+  fi
 else
-  echo "--- stage1 skipped (PlaidBox already installed or installer missing) ---" >> "$LOG"
+  put_status 99 pending pending stage1
+  rm -rf "$T"
+  mkdir -p "$T"
+  echo "--- stage1: extract offline PlaidBox installer ---" >> "$LOG"
+  read_payload | tar -xf - -C "$T" install.sh bundle.tar.gz bundle.tar.gz.sig >> "$LOG" 2>&1
+  if [ -f "$T/install.sh" ]; then
+    echo "--- stage1: offline PlaidBox install ---" >> "$LOG"
+    ( cd "$T" && PLAIDBOX_OFFLINE_DIR="$T" PLAIDBOX_NO_CF_PREFER=1 /bin/bash "$T/install.sh" --popup ) >> "$LOG" 2>&1
+    rc1=$?
+  else
+    echo "stage1 failed: installer not found in payload" >> "$LOG"
+    rc1=1
+  fi
+  echo "stage1 rc=$rc1" >> "$LOG"
 fi
 
 # stage2: extract tesla-autoinstall payload to /home/tesla/u and run run.sh
 rc2=0
 if [ "$rc1" = 0 ]; then
+  put_status 99 "$rc1" pending stage2
   echo "--- stage2: tesla-autoinstall ---" >> "$LOG"
   mkdir -p /home/tesla/u
-  tar -xf "$T/payload.tar" -C /home/tesla/u README.txt run.sh config core.tar.gz apviz-models.tar.gz pkgs packs >> "$LOG" 2>&1
+  read_payload | tar -xf - -C /home/tesla/u README.txt run.sh config core.tar.gz apviz-models.tar.gz pkgs packs >> "$LOG" 2>&1
   chmod 755 /home/tesla/u/run.sh 2>/dev/null
+  put_status 99 "$rc1" running stage2-run
   /bin/sh /home/tesla/u/run.sh >> "$LOG" 2>&1
   rc2=$?
   echo "stage2 rc=$rc2" >> "$LOG"
@@ -411,21 +441,11 @@ else
   echo "--- stage2 skipped (PlaidBox not installed) ---" >> "$LOG"
   rc2=1
 fi
-rm -f "$T/payload.tar"
+rm -rf "$T"
 
 rc=$rc1
 [ "$rc" = 0 ] && rc=$rc2
-{
-  echo "TESLA_LVM_USB_RESULT rc=$rc stage1=$rc1 stage2=$rc2"
-  echo "time=$(date 2>/dev/null)"
-  id 2>&1
-  uname -a 2>&1
-  echo "firmware=$(cat /etc/customer-version 2>/dev/null)"
-  tail -n 12 "$LOG" 2>/dev/null
-} > /tmp/.tesla_lvm_status 2>/dev/null
-dd if=/tmp/.tesla_lvm_status of="$D" bs=512 seek=$STATUS_LBA conv=notrunc,sync,fsync 2>/dev/null
-head -c @LOG_MAX@ "$LOG" 2>/dev/null | dd of="$D" bs=512 seek=$LOG_LBA conv=notrunc,sync,fsync 2>/dev/null
-sync
+put_status "$rc" "$rc1" "$rc2" done
 exit 0
 '@
     $t = $t.Replace("`r`n", "`n")
@@ -748,6 +768,8 @@ function Test-LvmUsb([int]$diskNum) {
         $first = ($status -split "`n")[0].Trim()
         if ([regex]::IsMatch($first, 'rc=0\b')) {
             $verdict = '镜像完整，车机已执行成功（' + $first + '）。'
+        } elseif (($first -match 'stage=') -and ($first -notmatch 'stage=done')) {
+            $verdict = '镜像完整，车机已触发，安装进行中（' + $first + '）—— root 已拿到，代理正在装；保持 U 盘插着，等 3~8 分钟后再点「校验 U 盘镜像」看结果。'
         } else {
             $verdict = '镜像完整，车机已执行但返回非 0（' + $first + '），请看下方日志。'
         }
