@@ -304,6 +304,7 @@ $LvmLogLba     = 131584
 $LvmLogMax     = 65536
 $LvmPayloadLba = 262144
 $LvmBaseBytes  = 134217728
+$LvmPvBlobSha256 = '35b9c58a419de0c1e46089c35027f77d004e9cc3b4de5a1d05a4d6332e19b117'
 
 function Find-TarExe {
     if ($env:OS -eq 'Windows_NT') {
@@ -553,6 +554,135 @@ function Read-LvmResult([int]$diskNum) {
         return [ordered]@{ ok = $false; error = ('读取失败：' + $_.Exception.Message) }
     } finally {
         if ($fs) { try { $fs.Close() } catch {} }
+    }
+}
+
+function Read-DiskBytes([System.IO.FileStream]$fs, [int64]$offset, [int]$count) {
+    $buf = New-Object byte[] $count
+    [void]$fs.Seek($offset, [System.IO.SeekOrigin]::Begin)
+    $r = 0
+    while ($r -lt $count) {
+        $n = $fs.Read($buf, $r, $count - $r)
+        if ($n -le 0) { break }
+        $r += $n
+    }
+    return ,$buf
+}
+
+function Test-LvmUsb([int]$diskNum) {
+    $rawPath = '\\.\PhysicalDrive' + $diskNum
+    $enc = [System.Text.Encoding]::ASCII
+    $checks = New-Object System.Collections.ArrayList
+    $fs = $null
+    try {
+        $fs = [System.IO.FileStream]::new($rawPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite, 65536)
+        $lba0 = Read-DiskBytes $fs 0 512
+        $pv = Read-DiskBytes $fs 512 (20 * 512)
+        $ag = Read-DiskBytes $fs ([int64]($LvmAgentLba * 512)) (16 * 512)
+        $stRaw = Read-DiskBytes $fs ([int64]($LvmStatusLba * 512)) 512
+        $logRaw = Read-DiskBytes $fs ([int64]($LvmLogLba * 512)) $LvmLogMax
+        $pl = Read-DiskBytes $fs ([int64]($LvmPayloadLba * 512)) 512
+        $devBytes = [int64]0
+        try { $devBytes = [int64]$fs.Seek(0, [System.IO.SeekOrigin]::End) } catch { }
+    } catch {
+        return [ordered]@{ ok = $false; error = ('校验失败：' + $_.Exception.Message) }
+    } finally {
+        if ($fs) { try { $fs.Close() } catch { } }
+    }
+
+    # 1) loader (LBA 0)
+    $loader = $enc.GetString($lba0)
+    $i = $loader.IndexOf([char]0); if ($i -ge 0) { $loader = $loader.Substring(0, $i) }
+    $mAgent = [regex]::Match($loader, 'head -c (\d+)')
+    $agentExpected = 0
+    if ($mAgent.Success) { $agentExpected = [int]$mAgent.Groups[1].Value }
+    $loaderOk = $loader.StartsWith('#!/bin/sh') -and $loader.Contains('skip=131072') -and $agentExpected -gt 0
+    if ($loaderOk) {
+        $loaderDetail = 'loader ' + $enc.GetByteCount($loader) + ' 字节，读取 LBA 131072 的 agent ' + $agentExpected + ' 字节'
+    } else {
+        $loaderDetail = '不是 LVM 引导脚本（扇区开头：' + $loader.Substring(0, [Math]::Min(48, $loader.Length)) + '）'
+    }
+
+    # 2) PV metadata (LBA 1..20)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $pvSha = ([BitConverter]::ToString($sha.ComputeHash($pv))).Replace('-', '').ToLower() } finally { $sha.Dispose() }
+    $pvHasLabel = $enc.GetString($pv, 0, 512).Contains('LABELONE')
+    $pvOk = $pvHasLabel -and ($pvSha -eq $LvmPvBlobSha256)
+    if ($pvOk) {
+        $pvDetail = 'B_66030 PV 元数据校验一致（sha256 ' + $pvSha.Substring(0, 16) + '…）'
+    } else {
+        $pvDetail = 'PV 元数据不符：LABELONE=' + $(if ($pvHasLabel) { '有' } else { '无' }) + '，sha256 ' + $pvSha.Substring(0, 16) + '…（应为 ' + $LvmPvBlobSha256.Substring(0, 16) + '…）'
+    }
+
+    # 3) agent (LBA 131072)
+    $agentText = $enc.GetString($ag)
+    $i = $agentText.IndexOf([char]0); if ($i -ge 0) { $agentText = $agentText.Substring(0, $i) }
+    $agentLen = $agentText.Length
+    $mPb = [regex]::Match($agentText, 'PAYLOAD_BYTES=(\d+)')
+    $payloadBytes = [int64]0
+    if ($mPb.Success) { $payloadBytes = [int64]$mPb.Groups[1].Value }
+    $agentOk = $agentText.Contains('TESLA-LVM-USB-AGENT') -and $payloadBytes -gt 0 -and ($agentExpected -eq 0 -or $agentLen -eq $agentExpected)
+    if ($agentOk) {
+        $agentDetail = 'agent ' + $agentLen + ' 字节，声明负载 ' + $payloadBytes + ' 字节'
+    } else {
+        $agentDetail = 'agent 异常：标记=' + $(if ($agentText.Contains('TESLA-LVM-USB-AGENT')) { '有' } else { '无' }) + '，长度 ' + $agentLen + '（loader 期望 ' + $agentExpected + '），PAYLOAD_BYTES=' + $payloadBytes
+    }
+
+    # 4) payload (LBA 262144)
+    $firstName = $enc.GetString($pl, 0, 100)
+    $i = $firstName.IndexOf([char]0); if ($i -ge 0) { $firstName = $firstName.Substring(0, $i) }
+    $ustar = $enc.GetString($pl, 257, 5)
+    $payloadOk = ($ustar -eq 'ustar') -and ($firstName -eq 'install.sh') -and $payloadBytes -gt 0
+    $needEnd = [int64]([int64]$LvmPayloadLba * 512 + $payloadBytes)
+    $sizeOk = ($devBytes -le 0) -or ($payloadBytes -gt 0 -and $devBytes -ge $needEnd)
+    if ($payloadOk -and $sizeOk) {
+        $payloadDetail = 'tar 头正常（首个条目 install.sh），负载 ' + $payloadBytes + ' 字节，结束于 ' + $needEnd + ' 字节'
+    } elseif (-not $payloadOk) {
+        $payloadDetail = 'tar 头异常：ustar=' + $ustar + '，首个条目 ' + $firstName.Substring(0, [Math]::Min(40, $firstName.Length))
+    } else {
+        $payloadDetail = 'U 盘容量不足：负载结束于 ' + $needEnd + ' 字节，U 盘只有 ' + $devBytes + ' 字节'
+    }
+
+    # 5) car execution record (status / log sectors)
+    $status = [System.Text.Encoding]::UTF8.GetString($stRaw).TrimEnd([char]0).Trim()
+    $logText = [System.Text.Encoding]::UTF8.GetString($logRaw).TrimEnd([char]0).Trim()
+    $triggered = $status.StartsWith('TESLA_LVM_USB_RESULT')
+
+    [void]$checks.Add([ordered]@{ name = '引导脚本（LBA 0）'; ok = $loaderOk; detail = $loaderDetail })
+    [void]$checks.Add([ordered]@{ name = 'LVM2 PV 元数据（LBA 1~20）'; ok = $pvOk; detail = $pvDetail })
+    [void]$checks.Add([ordered]@{ name = 'root 代理脚本（LBA 131072）'; ok = $agentOk; detail = $agentDetail })
+    [void]$checks.Add([ordered]@{ name = '离线负载（LBA 262144）'; ok = ($payloadOk -and $sizeOk); detail = $payloadDetail })
+    if ($triggered) {
+        $stFirst = ($status -split "`n")[0].Trim()
+        [void]$checks.Add([ordered]@{ name = '车机执行记录（LBA 131328）'; ok = $true; detail = $stFirst })
+    } else {
+        [void]$checks.Add([ordered]@{ name = '车机执行记录（LBA 131328）'; ok = $false; detail = '空：车机还没有回写安装结果' })
+    }
+    $imageOk = $loaderOk -and $pvOk -and $agentOk -and $payloadOk -and $sizeOk
+
+    if (-not $imageOk) {
+        $looksFat = (($lba0[510] -eq 0x55) -and ($lba0[511] -eq 0xAA)) -or $enc.GetString($lba0).Contains('FAT')
+        if ($looksFat -and (-not $loaderOk) -and (-not $pvOk)) {
+            $verdict = '这支 U 盘是普通 FAT32/MBR 盘（或旧固件 N-2 安装盘），不是 300.12 LVM 镜像 —— 可能选错了盘，或用的是旧固件栏制作。'
+        } else {
+            $verdict = '镜像不完整（上面的 ✗ 项有问题）：这支 U 盘不是有效的 2026.26.300.12 LVM 安装盘，请重新制作。'
+        }
+    } elseif ($triggered) {
+        $first = ($status -split "`n")[0].Trim()
+        if ([regex]::IsMatch($first, 'rc=0\b')) {
+            $verdict = '镜像完整，车机已执行成功（' + $first + '）。'
+        } else {
+            $verdict = '镜像完整，车机已执行但返回非 0（' + $first + '），请看下方日志。'
+        }
+    } else {
+        $verdict = '镜像完整无误，但车机端没有任何执行记录 —— U 盘没问题，是车机没有触发。请确认：① 车机固件是 2026.26.300.12（200.x 旧固件没有 69-dm-lvm.rules，插上不会有任何反应）；② P 档驻车、屏幕亮着；③ U 盘直接插车机 USB 口（不要用 HUB），插上等 2 分钟。'
+    }
+
+    return [ordered]@{
+        ok = $true; stage = 'done'; device = $diskNum
+        image_ok = $imageOk; triggered = $triggered
+        verdict = $verdict; checks = @($checks.ToArray())
+        status = $status; log = $logText
     }
 }
 
@@ -1035,7 +1165,9 @@ $PAGE_HTML = @'
           <div id="lvmResultWrap"></div>
           <div class="inspect">
             <button class="btn small" id="inspectBtn">读取车机安装结果</button>
+            <button class="btn small" id="verifyBtn">校验 U 盘镜像</button>
             <div id="inspectWrap"></div>
+            <div id="verifyWrap"></div>
           </div>
           <div class="support-box">
             <b>车机上怎么用（300.12）：</b>P 档驻车、屏幕亮着 → 把这支 U 盘<b>插上即可</b>（不用拔出）→ 等 1~2 分钟自动安装，屏幕会弹 PlaidBox 安装进度 → 装完拔下 U 盘插回电脑，点「读取车机安装结果」查看状态与日志。<br>
@@ -1165,6 +1297,7 @@ function updateMakeBtn() {
   $("makeBtn").disabled = !(can && $("confirmChk").checked);
   $("lvmMakeBtn").disabled = !(can && $("lvmConfirmChk").checked && lvmOk);
   $("inspectBtn").disabled = !(selected && !busy);
+  $("verifyBtn").disabled = !(selected && !busy);
 }
 
 function jobLogs(job) {
@@ -1399,6 +1532,64 @@ $("inspectBtn").onclick = async () => {
     w.appendChild(el("div", "errbox", "读取失败：" + e));
   }
 };
+$("verifyBtn").onclick = async () => {
+  if (!selected) return;
+  const w = $("verifyWrap");
+  w.innerHTML = "";
+  w.appendChild(el("div", "msg", "正在只读校验 U 盘上的 300.12 LVM 镜像…"));
+  try {
+    const res = await fetch("/api/verify-lvm", { method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ device_id: selected }) }).then(r => r.json());
+    w.innerHTML = "";
+    if (!res.ok) { w.appendChild(el("div", "errbox", "校验失败：" + (res.error || "未知错误"))); return; }
+    const verdict = String(res.verdict || "");
+    let boxCls = "warnbox", prefix = "! ";
+    if (!res.image_ok) { boxCls = "errbox"; prefix = "✗ "; }
+    else if (res.triggered) {
+      const first = (String(res.status || "").split("\n")[0] || "");
+      const okRun = /rc=0\b/.test(first);
+      boxCls = okRun ? "okbox" : "errbox";
+      prefix = okRun ? "✓ " : "✗ ";
+    }
+    const vbox = el("div", boxCls);
+    vbox.style.whiteSpace = "pre-wrap";
+    vbox.textContent = prefix + verdict;
+    w.appendChild(vbox);
+    const list = el("div", "");
+    list.style.marginTop = "8px";
+    (res.checks || []).forEach(c => {
+      const row = el("div", "");
+      row.style.cssText = "display:flex;gap:8px;font-size:12.5px;line-height:1.7;color:#374151";
+      const mark = el("span", "", c.ok ? "✓" : "✗");
+      mark.style.cssText = "flex:none;font-weight:700;color:" + (c.ok ? "var(--ok)" : "var(--err)");
+      const txt = el("span", "", "");
+      const nm = el("b", "", c.name + "：");
+      txt.appendChild(nm);
+      txt.appendChild(document.createTextNode(c.detail || ""));
+      row.appendChild(mark);
+      row.appendChild(txt);
+      list.appendChild(row);
+    });
+    w.appendChild(list);
+    const st = String(res.status || "").trim();
+    const lg = String(res.log || "").trim();
+    if (st) {
+      const b = el("div", "okbox");
+      b.style.whiteSpace = "pre-wrap";
+      b.style.marginTop = "8px";
+      b.textContent = st;
+      w.appendChild(b);
+    }
+    if (lg) {
+      const pre = el("pre", "log", lg);
+      pre.style.maxHeight = "260px";
+      w.appendChild(pre);
+    }
+  } catch (e) {
+    w.innerHTML = "";
+    w.appendChild(el("div", "errbox", "校验失败：" + e));
+  }
+};
 $("makeBtn").onclick = async () => {
   if (!selected) return;
   const dev = devices.find(d => d.id === selected);
@@ -1603,6 +1794,16 @@ while ($true) {
                 Send-Json $ctx ([ordered]@{ ok = $false; error = '未找到该 U 盘，请插好 U 盘后点「刷新」' })
             } else {
                 Send-Json $ctx (Read-LvmResult $dn)
+            }
+        }
+        elseif ($method -eq 'POST' -and $path -eq '/api/verify-lvm') {
+            $body = Read-BodyJson $req
+            if ($null -eq $body) { $body = [pscustomobject]@{} }
+            $dn = Get-DiskNumberFromId ([string]$body.device_id) $body.disk_number
+            if ($dn -lt 0) {
+                Send-Json $ctx ([ordered]@{ ok = $false; error = '未找到该 U 盘，请插好 U 盘后点「刷新」' })
+            } else {
+                Send-Json $ctx (Test-LvmUsb $dn)
             }
         }
         elseif ($method -eq 'POST' -and $path -eq '/api/eject') {

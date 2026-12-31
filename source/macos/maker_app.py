@@ -420,6 +420,26 @@ def inspect_lvm(device: dict) -> dict:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def verify_lvm(device: dict) -> dict:
+    """只读校验 U 盘上的 300.12 LVM 镜像（PV 元数据 / loader / agent / 负载 / 车机执行记录）。"""
+    tmpdir = Path(tempfile.mkdtemp(prefix="tesla-verify-"))
+    result_file = tmpdir / "verify.json"
+    args = ["verify-lvm", "--device", str(device.get("node") or ""), "--result-file", str(result_file)]
+    try:
+        rc, message = usb_core.run_privileged_helper(args, timeout=180)
+        res = None
+        if result_file.exists():
+            try:
+                res = json.loads(result_file.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                res = None
+        if res is None:
+            res = {"ok": False, "error": message or f"校验失败（退出码 {rc}）"}
+        return res
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 PAGE_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -602,7 +622,9 @@ PAGE_HTML = r"""<!DOCTYPE html>
           <div id="lvmResultWrap"></div>
           <div class="inspect">
             <button class="btn small" id="inspectBtn">读取车机安装结果</button>
+            <button class="btn small" id="verifyBtn">校验 U 盘镜像</button>
             <div id="inspectWrap"></div>
+            <div id="verifyWrap"></div>
           </div>
           <div class="support-box">
             <b>车机上怎么用（300.12）：</b>P 档驻车、屏幕亮着 → 把这支 U 盘<b>插上即可</b>（不用拔出）→ 等 1~2 分钟自动安装，屏幕会弹 PlaidBox 安装进度 → 装完拔下 U 盘插回电脑，点「读取车机安装结果」查看状态与日志。<br>
@@ -731,6 +753,7 @@ function updateMakeBtn() {
   $("makeBtn").disabled = !(can && $("confirmChk").checked);
   $("lvmMakeBtn").disabled = !(can && $("lvmConfirmChk").checked && lvmOk);
   $("inspectBtn").disabled = !(selected && !busy);
+  $("verifyBtn").disabled = !(selected && !busy);
 }
 
 function jobLogs(job) {
@@ -965,6 +988,64 @@ $("inspectBtn").onclick = async () => {
     w.appendChild(el("div", "errbox", "读取失败：" + e));
   }
 };
+$("verifyBtn").onclick = async () => {
+  if (!selected) return;
+  const w = $("verifyWrap");
+  w.innerHTML = "";
+  w.appendChild(el("div", "msg", "正在只读校验 U 盘上的 300.12 LVM 镜像（可能弹出管理员授权）…"));
+  try {
+    const res = await fetch("/api/verify-lvm", { method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ device_id: selected }) }).then(r => r.json());
+    w.innerHTML = "";
+    if (!res.ok) { w.appendChild(el("div", "errbox", "校验失败：" + (res.error || "未知错误"))); return; }
+    const verdict = String(res.verdict || "");
+    let boxCls = "warnbox", prefix = "! ";
+    if (!res.image_ok) { boxCls = "errbox"; prefix = "✗ "; }
+    else if (res.triggered) {
+      const first = (String(res.status || "").split("\n")[0] || "");
+      const okRun = /rc=0\b/.test(first);
+      boxCls = okRun ? "okbox" : "errbox";
+      prefix = okRun ? "✓ " : "✗ ";
+    }
+    const vbox = el("div", boxCls);
+    vbox.style.whiteSpace = "pre-wrap";
+    vbox.textContent = prefix + verdict;
+    w.appendChild(vbox);
+    const list = el("div", "");
+    list.style.marginTop = "8px";
+    (res.checks || []).forEach(c => {
+      const row = el("div", "");
+      row.style.cssText = "display:flex;gap:8px;font-size:12.5px;line-height:1.7;color:#374151";
+      const mark = el("span", "", c.ok ? "✓" : "✗");
+      mark.style.cssText = "flex:none;font-weight:700;color:" + (c.ok ? "var(--ok)" : "var(--err)");
+      const txt = el("span", "", "");
+      const nm = el("b", "", c.name + "：");
+      txt.appendChild(nm);
+      txt.appendChild(document.createTextNode(c.detail || ""));
+      row.appendChild(mark);
+      row.appendChild(txt);
+      list.appendChild(row);
+    });
+    w.appendChild(list);
+    const st = String(res.status || "").trim();
+    const lg = String(res.log || "").trim();
+    if (st) {
+      const b = el("div", "okbox");
+      b.style.whiteSpace = "pre-wrap";
+      b.style.marginTop = "8px";
+      b.textContent = st;
+      w.appendChild(b);
+    }
+    if (lg) {
+      const pre = el("pre", "log", lg);
+      pre.style.maxHeight = "260px";
+      w.appendChild(pre);
+    }
+  } catch (e) {
+    w.innerHTML = "";
+    w.appendChild(el("div", "errbox", "校验失败：" + e));
+  }
+};
 $("makeBtn").onclick = async () => {
   if (!selected) return;
   const dev = devices.find(d => d.id === selected);
@@ -1065,6 +1146,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": "未找到该 U 盘（插好 U 盘后点「刷新」）"})
                 return
             self._json(inspect_lvm(device))
+            return
+        if path == "/api/verify-lvm":
+            info = payload_info()
+            devices, _ = list_devices(info.get("bytes") or 0)
+            device_id = str(body.get("device_id") or "")
+            base_id = os.path.basename(device_id)
+            device = next((d for d in devices
+                           if d["id"] in (device_id, base_id) or d.get("node") == device_id), None)
+            if not device:
+                self._json({"ok": False, "error": "未找到该 U 盘（插好 U 盘后点「刷新」）"})
+                return
+            self._json(verify_lvm(device))
             return
         if path == "/api/eject":
             info = payload_info()

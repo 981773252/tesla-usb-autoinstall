@@ -976,6 +976,8 @@ LVM_LOG_LBA = 131584
 LVM_LOG_MAX = 65536
 LVM_PAYLOAD_LBA = 262144
 LVM_BASE_BYTES = 128 * 1024 * 1024  # 与 B_66030 基底镜像一致（PV label device_size）
+# LBA 1..20（20 个扇区）的 B_66030 PV 元数据块 SHA-256，校验 U 盘时用于确认伪造 PV 完整
+LVM_PV_BLOB_SHA256 = "35b9c58a419de0c1e46089c35027f77d004e9cc3b4de5a1d05a4d6332e19b117"
 
 LVM_INSTALL_PATCH_OLD = '''    plaidbox_download_resumable "$BUNDLE_URL" "$BUNDLE_TGZ" 1 "$BASE_URL"
     plaidbox_download_resumable "$SIG_URL" "$SIG_B64" 0 "$BASE_URL"'''
@@ -1339,6 +1341,124 @@ def cmd_inspect_lvm(args) -> dict:
     return result
 
 
+def cmd_verify_lvm(args) -> dict:
+    """只读校验 U 盘上的 300.12 LVM 镜像：PV 元数据 / loader / agent / 负载 / 车机执行记录。"""
+    import re as _re
+
+    result = {"ok": False, "op": "verify_lvm", "stage": "init", "image_ok": False, "triggered": False,
+              "checks": [], "verdict": "", "status": "", "log": ""}
+
+    def chk(name: str, ok: bool, detail: str) -> bool:
+        result["checks"].append({"name": name, "ok": bool(ok), "detail": detail})
+        return bool(ok)
+
+    try:
+        device = args.device or ""
+        if platform.system() != "Darwin" or not _re.fullmatch(r"/dev/disk\d+", device):
+            result.update(stage="args", error="设备节点无效或当前平台不支持")
+            return result
+        raw = device.replace("/dev/disk", "/dev/rdisk")
+        fd = _open_device(raw, False)
+        try:
+            def rd(lba: int, count: int = 1) -> bytes:
+                return _read_at(fd, lba * SECTOR, count * SECTOR)
+            lba0 = rd(0)
+            pv = rd(1, 20)
+            ag = rd(LVM_AGENT_LBA, 16)
+            st_raw = rd(LVM_STATUS_LBA)
+            log_raw = rd(LVM_LOG_LBA, LVM_LOG_MAX // SECTOR)
+            pl = rd(LVM_PAYLOAD_LBA)
+            try:
+                dev_bytes = os.lseek(fd, 0, os.SEEK_END)
+            except OSError:
+                dev_bytes = 0
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        # 1) loader（LBA 0）
+        loader = lba0.split(b"\x00", 1)[0].decode("ascii", "replace")
+        m_agent = _re.search(r"head -c (\d+)", loader)
+        agent_expected = int(m_agent.group(1)) if m_agent else 0
+        loader_ok = loader.startswith("#!/bin/sh") and "skip=131072" in loader and agent_expected > 0
+        if loader_ok:
+            loader_detail = "loader %d 字节，读取 LBA 131072 的 agent %d 字节" % (len(loader.encode("ascii", "replace")), agent_expected)
+        else:
+            loader_detail = "不是 LVM 引导脚本（扇区开头：%r）" % loader[:48]
+
+        # 2) PV 元数据（LBA 1..20）
+        pv_sha = hashlib.sha256(pv).hexdigest()
+        pv_ok = (b"LABELONE" in pv[:512]) and (pv_sha == LVM_PV_BLOB_SHA256)
+        if pv_ok:
+            pv_detail = "B_66030 PV 元数据校验一致（sha256 %s…）" % pv_sha[:16]
+        else:
+            pv_detail = "PV 元数据不符：LABELONE=%s，sha256 %s…（应为 %s…）" % (
+                "有" if b"LABELONE" in pv[:512] else "无", pv_sha[:16], LVM_PV_BLOB_SHA256[:16])
+
+        # 3) agent（LBA 131072）
+        agent_text = ag.split(b"\x00", 1)[0].decode("ascii", "replace")
+        agent_len = len(agent_text)
+        m_pb = _re.search(r"PAYLOAD_BYTES=(\d+)", agent_text)
+        payload_bytes = int(m_pb.group(1)) if m_pb else 0
+        agent_ok = ("TESLA-LVM-USB-AGENT" in agent_text) and payload_bytes > 0 and (
+            agent_expected == 0 or agent_len == agent_expected)
+        if agent_ok:
+            agent_detail = "agent %d 字节，声明负载 %d 字节" % (agent_len, payload_bytes)
+        else:
+            agent_detail = "agent 异常：标记=%s，长度 %d（loader 期望 %d），PAYLOAD_BYTES=%d" % (
+                "有" if "TESLA-LVM-USB-AGENT" in agent_text else "无", agent_len, agent_expected, payload_bytes)
+
+        # 4) 离线负载（LBA 262144）
+        first_name = pl[:100].split(b"\x00", 1)[0].decode("ascii", "replace")
+        payload_ok = (pl[257:262] == b"ustar") and (first_name == "install.sh") and payload_bytes > 0
+        need_end = LVM_PAYLOAD_LBA * SECTOR + payload_bytes if payload_bytes > 0 else 0
+        size_ok = (dev_bytes <= 0) or (need_end > 0 and dev_bytes >= need_end)
+        if payload_ok and size_ok:
+            payload_detail = "tar 头正常（首个条目 install.sh），负载 %d 字节，结束于 %d 字节" % (payload_bytes, need_end)
+        elif not payload_ok:
+            payload_detail = "tar 头异常：ustar=%r，首个条目 %r" % (pl[257:262], first_name[:40])
+        else:
+            payload_detail = "U 盘容量不足：负载结束于 %d 字节，U 盘只有 %d 字节" % (need_end, dev_bytes)
+
+        # 5) 车机执行记录（状态扇区 / 日志扇区）
+        status = st_raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+        log_text = log_raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+        triggered = status.startswith("TESLA_LVM_USB_RESULT")
+
+        chk("引导脚本（LBA 0）", loader_ok, loader_detail)
+        chk("LVM2 PV 元数据（LBA 1~20）", pv_ok, pv_detail)
+        chk("root 代理脚本（LBA 131072）", agent_ok, agent_detail)
+        chk("离线负载（LBA 262144）", payload_ok and size_ok, payload_detail)
+        chk("车机执行记录（LBA 131328）", triggered,
+            (status.splitlines()[0] if triggered else "空：车机还没有回写安装结果"))
+        image_ok = loader_ok and pv_ok and agent_ok and payload_ok and size_ok
+
+        if not image_ok:
+            looks_fat = (lba0[510:512] == b"\x55\xaa") or (b"FAT" in lba0[:512])
+            if looks_fat and not loader_ok and not pv_ok:
+                verdict = "这支 U 盘是普通 FAT32/MBR 盘（或旧固件 N-2 安装盘），不是 300.12 LVM 镜像 —— 可能选错了盘，或用的是旧固件栏制作。"
+            else:
+                verdict = "镜像不完整（上面的 ✗ 项有问题）：这支 U 盘不是有效的 2026.26.300.12 LVM 安装盘，请重新制作。"
+        elif triggered:
+            first = status.splitlines()[0]
+            if _re.search(r"rc=0\b", first):
+                verdict = "镜像完整，车机已执行成功（%s）。" % first
+            else:
+                verdict = "镜像完整，车机已执行但返回非 0（%s），请看下方日志。" % first
+        else:
+            verdict = ("镜像完整无误，但车机端没有任何执行记录 —— U 盘没问题，是车机没有触发。"
+                       "请确认：① 车机固件是 2026.26.300.12（200.x 旧固件没有 69-dm-lvm.rules，插上不会有任何反应）；"
+                       "② P 档驻车、屏幕亮着；③ U 盘直接插车机 USB 口（不要用 HUB），插上等 2 分钟。")
+
+        result.update(ok=True, stage="done", device=device, image_ok=image_ok, triggered=triggered,
+                      verdict=verdict, status=status, log=log_text)
+    except Exception as exc:  # noqa: BLE001
+        result.update(stage="exception", error=f"校验失败：{exc}")
+    return result
+
+
 def _write_result(result_file: str, result: dict) -> None:
     if not result_file:
         return
@@ -1454,6 +1574,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ilvm = sub.add_parser("inspect-lvm", help="只读读取车机回写到 U 盘的 LVM 模式安装结果与日志")
     p_ilvm.add_argument("--device", required=True)
     p_ilvm.add_argument("--result-file", default="")
+
+    p_vlvm = sub.add_parser("verify-lvm", help="只读校验 U 盘上的 300.12 LVM 镜像（PV 元数据 / loader / agent / 负载 / 车机执行记录）")
+    p_vlvm.add_argument("--device", required=True)
+    p_vlvm.add_argument("--result-file", default="")
     return parser
 
 
@@ -1474,6 +1598,8 @@ def main(argv=None) -> int:
             result = cmd_make_lvm(args)
         elif args.command == "inspect-lvm":
             result = cmd_inspect_lvm(args)
+        elif args.command == "verify-lvm":
+            result = cmd_verify_lvm(args)
         else:
             result = cmd_dismount(args)
     except Exception as exc:  # noqa: BLE001 - 任何异常都要落到 result 文件里
