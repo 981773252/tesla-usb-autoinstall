@@ -300,9 +300,11 @@ $LvmPbDir      = Join-Path $LvmDir 'pb'
 $LvmAgentLba   = 131072
 $LvmAgentMax   = 8192
 $LvmStatusLba  = 131328
+$LvmMarkerLba  = 131329
 $LvmLogLba     = 131584
 $LvmLogMax     = 65536
 $LvmPayloadLba = 262144
+$LvmOtherRcLba = 262272
 $LvmBaseBytes  = 134217728
 $LvmPvBlobSha256 = '35b9c58a419de0c1e46089c35027f77d004e9cc3b4de5a1d05a4d6332e19b117'
 
@@ -322,6 +324,7 @@ export PATH
 D="$0"
 [ -b "$D" ] || D=/dev/sda
 export D
+printf L | dd of="$D" bs=512 seek=131329 conv=notrunc,sync,fsync 2>/dev/null
 F=/tmp/.tlvm$$.sh
 dd if="$D" bs=512 skip=131072 count=16 2>/dev/null|head -c @AGENT_BYTES@ > "$F"||exit 0
 [ -s "$F" ]||exit 0
@@ -549,6 +552,16 @@ function Read-LvmResult([int]$diskNum) {
         $r = 0
         while ($r -lt 65536) { $n = $fs.Read($lg, $r, 65536 - $r); if ($n -le 0) { break }; $r += $n }
         $logText = ([System.Text.Encoding]::UTF8.GetString($lg)).TrimEnd([char]0)
+        # 兼容第三方 128MiB 在线版镜像（plaidbox_install_usb.img）：rc 在 LBA 262272、日志在 LBA 262144
+        if ([string]::IsNullOrWhiteSpace($status) -and [string]::IsNullOrWhiteSpace($logText)) {
+            $rcBuf = Read-DiskBytes $fs ([int64]($LvmOtherRcLba * 512)) 512
+            $rcText = ([System.Text.Encoding]::UTF8.GetString($rcBuf)).TrimEnd([char]0).Trim()
+            if ($rcText.StartsWith('rc=')) {
+                $status = $rcText
+                $flBuf = Read-DiskBytes $fs ([int64]($LvmPayloadLba * 512)) 65536
+                $logText = ([System.Text.Encoding]::UTF8.GetString($flBuf)).TrimEnd([char]0)
+            }
+        }
         return [ordered]@{ ok = $true; status = $status; log = $logText }
     } catch {
         return [ordered]@{ ok = $false; error = ('读取失败：' + $_.Exception.Message) }
@@ -580,6 +593,9 @@ function Test-LvmUsb([int]$diskNum) {
         $pv = Read-DiskBytes $fs 512 (20 * 512)
         $ag = Read-DiskBytes $fs ([int64]($LvmAgentLba * 512)) (16 * 512)
         $stRaw = Read-DiskBytes $fs ([int64]($LvmStatusLba * 512)) 512
+        $mkRaw = Read-DiskBytes $fs ([int64]($LvmMarkerLba * 512)) 512
+        $rcRaw = Read-DiskBytes $fs ([int64]($LvmOtherRcLba * 512)) 512
+        $flRaw = Read-DiskBytes $fs ([int64]($LvmPayloadLba * 512)) $LvmLogMax
         $logRaw = Read-DiskBytes $fs ([int64]($LvmLogLba * 512)) $LvmLogMax
         $pl = Read-DiskBytes $fs ([int64]($LvmPayloadLba * 512)) 512
         $devBytes = [int64]0
@@ -596,12 +612,8 @@ function Test-LvmUsb([int]$diskNum) {
     $mAgent = [regex]::Match($loader, 'head -c (\d+)')
     $agentExpected = 0
     if ($mAgent.Success) { $agentExpected = [int]$mAgent.Groups[1].Value }
-    $loaderOk = $loader.StartsWith('#!/bin/sh') -and $loader.Contains('skip=131072') -and $agentExpected -gt 0
-    if ($loaderOk) {
-        $loaderDetail = 'loader ' + $enc.GetByteCount($loader) + ' 字节，读取 LBA 131072 的 agent ' + $agentExpected + ' 字节'
-    } else {
-        $loaderDetail = '不是 LVM 引导脚本（扇区开头：' + $loader.Substring(0, [Math]::Min(48, $loader.Length)) + '）'
-    }
+    $loaderBasic = $loader.StartsWith('#!/bin/sh') -and $loader.Contains('skip=131072')
+    $loaderOk = $loaderBasic -and $agentExpected -gt 0
 
     # 2) PV metadata (LBA 1..20)
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -621,12 +633,12 @@ function Test-LvmUsb([int]$diskNum) {
     $mPb = [regex]::Match($agentText, 'PAYLOAD_BYTES=(\d+)')
     $payloadBytes = [int64]0
     if ($mPb.Success) { $payloadBytes = [int64]$mPb.Groups[1].Value }
-    $agentOk = $agentText.Contains('TESLA-LVM-USB-AGENT') -and $payloadBytes -gt 0 -and ($agentExpected -eq 0 -or $agentLen -eq $agentExpected)
-    if ($agentOk) {
-        $agentDetail = 'agent ' + $agentLen + ' 字节，声明负载 ' + $payloadBytes + ' 字节'
-    } else {
-        $agentDetail = 'agent 异常：标记=' + $(if ($agentText.Contains('TESLA-LVM-USB-AGENT')) { '有' } else { '无' }) + '，长度 ' + $agentLen + '（loader 期望 ' + $agentExpected + '），PAYLOAD_BYTES=' + $payloadBytes
-    }
+    $agentMarker = $agentText.Contains('TESLA-LVM-USB-AGENT')
+    $agentOk = $agentMarker -and $payloadBytes -gt 0 -and ($agentExpected -eq 0 -or $agentLen -eq $agentExpected)
+    # 其他工具做的 LVM 镜像（同一个 B_66030 PV + 同一个 loader/stage-2 位置，但没有本工具的 agent 标记）：
+    #   * 128MiB 在线版（plaidbox_install_usb.img）：curl 在线装/重激活 PlaidBox，rc 写 LBA 262272、日志写 LBA 262144
+    #   * Bruce-Ming 官方离线镜像：gzip 负载，状态写 LBA 131328（PLAIDBOX_USB_RESULT）
+    $foreign = $pvOk -and $loaderBasic -and (-not $agentMarker)
 
     # 4) payload (LBA 262144)
     $firstName = $enc.GetString($pl, 0, 100)
@@ -635,6 +647,72 @@ function Test-LvmUsb([int]$diskNum) {
     $payloadOk = ($ustar -eq 'ustar') -and ($firstName -eq 'install.sh') -and $payloadBytes -gt 0
     $needEnd = [int64]([int64]$LvmPayloadLba * 512 + $payloadBytes)
     $sizeOk = ($devBytes -le 0) -or ($payloadBytes -gt 0 -and $devBytes -ge $needEnd)
+
+    # 5) car execution record: loader marker (LBA 131329 'L') + install result
+    $status = [System.Text.Encoding]::UTF8.GetString($stRaw).TrimEnd([char]0).Trim()
+    $logText = [System.Text.Encoding]::UTF8.GetString($logRaw).TrimEnd([char]0).Trim()
+    $loaderRan = ($mkRaw.Length -gt 0) -and ($mkRaw[0] -eq 76)
+    $triggered = $status.StartsWith('TESLA_LVM_USB_RESULT')
+    $rcText = ([System.Text.Encoding]::UTF8.GetString($rcRaw)).TrimEnd([char]0).Trim()
+    $flText = ([System.Text.Encoding]::UTF8.GetString($flRaw)).TrimEnd([char]0).Trim()
+
+    if ($foreign) {
+        $gzPayload = ($pl[0] -eq 0x1F) -and ($pl[1] -eq 0x8B)
+        if ($gzPayload) {
+            $kind = '第三方离线版 LVM 镜像（Bruce-Ming 官方预构建镜像：仅离线装 PlaidBox，不含本工具的功能负载）'
+            $triggered = $status.StartsWith('PLAIDBOX_USB_RESULT')
+            $payloadDetail = 'gzip 离线负载（第三方 PlaidBox 安装包）'
+            $agentDetail = '第三方 stage-2（' + $agentLen + ' 字节）：离线装 PlaidBox（PLAIDBOX-USB-AGENT），不含本工具功能'
+        } else {
+            $kind = '第三方 128MiB 在线版 LVM 镜像（在线安装/重激活 PlaidBox，需要车机联网，不含离线负载与功能）'
+            $triggered = $rcText.StartsWith('rc=')
+            $status = $rcText
+            $logText = $flText
+            $payloadDetail = '无（128MiB 在线版镜像，需要车机联网）'
+            $agentDetail = '第三方 stage-2（' + $agentLen + ' 字节）：已装 PlaidBox 时重激活，否则 curl 在线安装；不含本工具功能'
+        }
+        if ($loaderRan) { $markerOk = $true; $markerDetail = '有（车机已执行 loader）' }
+        elseif ($triggered) { $markerOk = $true; $markerDetail = '无（该版本 loader 不写此标记，但车机已执行）' }
+        else { $markerOk = $false; $markerDetail = '无：车机没有执行 loader' }
+        [void]$checks.Add([ordered]@{ name = '引导脚本（LBA 0）'; ok = $true; detail = ('第三方 LVM loader（' + $enc.GetByteCount($loader) + ' 字节，从 LBA 131072 读 stage-2 交给 sh 执行）') })
+        [void]$checks.Add([ordered]@{ name = 'LVM2 PV 元数据（LBA 1~20）'; ok = $pvOk; detail = $pvDetail })
+        [void]$checks.Add([ordered]@{ name = 'root 代理脚本（LBA 131072）'; ok = $true; detail = $agentDetail })
+        [void]$checks.Add([ordered]@{ name = '离线负载（LBA 262144）'; ok = $true; detail = $payloadDetail })
+        [void]$checks.Add([ordered]@{ name = '车机触发标记（LBA 131329）'; ok = $markerOk; detail = $markerDetail })
+        if ($triggered) {
+            $stFirst = ($status -split "`n")[0].Trim()
+            [void]$checks.Add([ordered]@{ name = '车机执行记录'; ok = $true; detail = $stFirst })
+            if ([regex]::IsMatch($stFirst, 'rc=0\b')) {
+                $verdict = '这是' + $kind + '：车机已触发并执行成功（' + $stFirst + '）。它不含本工具的离线功能负载；要装车模/SR/应用等功能，请用本工具 300.12 栏制作的离线镜像。'
+            } else {
+                $verdict = '这是' + $kind + '：车机已触发但返回非 0（' + $stFirst + '），请看下方日志。'
+            }
+        } else {
+            [void]$checks.Add([ordered]@{ name = '车机执行记录'; ok = $false; detail = '空：车机还没有回写结果' })
+            if ($loaderRan) {
+                $verdict = '这是' + $kind + '：车机已执行 loader（已拿到 root，LBA 131329 有 ''L'' 标记），但还没有写回结果 —— 可能还在安装（保持 U 盘插着再等 1~2 分钟再读取）。'
+            } else {
+                $verdict = '这是' + $kind + '：镜像结构正常，但车机端没有任何执行记录 —— 是车机没有触发。请确认：① 车机固件是 2026.26.300.12；② P 档驻车、屏幕亮着；③ U 盘直接插车机 USB 口（不要用 HUB），插上等 2 分钟。'
+            }
+        }
+        return [ordered]@{
+            ok = $true; stage = 'done'; device = $diskNum
+            image_ok = $false; foreign = $true; triggered = $triggered; loader_ran = $loaderRan
+            verdict = $verdict; checks = @($checks.ToArray())
+            status = $status; log = $logText
+        }
+    }
+
+    if ($loaderOk) {
+        $loaderDetail = 'loader ' + $enc.GetByteCount($loader) + ' 字节，读取 LBA 131072 的 agent ' + $agentExpected + ' 字节'
+    } else {
+        $loaderDetail = '不是 LVM 引导脚本（扇区开头：' + $loader.Substring(0, [Math]::Min(48, $loader.Length)) + '）'
+    }
+    if ($agentOk) {
+        $agentDetail = 'agent ' + $agentLen + ' 字节，声明负载 ' + $payloadBytes + ' 字节'
+    } else {
+        $agentDetail = 'agent 异常：标记=' + $(if ($agentMarker) { '有' } else { '无' }) + '，长度 ' + $agentLen + '（loader 期望 ' + $agentExpected + '），PAYLOAD_BYTES=' + $payloadBytes
+    }
     if ($payloadOk -and $sizeOk) {
         $payloadDetail = 'tar 头正常（首个条目 install.sh），负载 ' + $payloadBytes + ' 字节，结束于 ' + $needEnd + ' 字节'
     } elseif (-not $payloadOk) {
@@ -643,11 +721,9 @@ function Test-LvmUsb([int]$diskNum) {
         $payloadDetail = 'U 盘容量不足：负载结束于 ' + $needEnd + ' 字节，U 盘只有 ' + $devBytes + ' 字节'
     }
 
-    # 5) car execution record (status / log sectors)
-    $status = [System.Text.Encoding]::UTF8.GetString($stRaw).TrimEnd([char]0).Trim()
-    $logText = [System.Text.Encoding]::UTF8.GetString($logRaw).TrimEnd([char]0).Trim()
-    $triggered = $status.StartsWith('TESLA_LVM_USB_RESULT')
-
+    if ($loaderRan) { $markerOk = $true; $markerDetail = '有（车机已执行 loader）' }
+    elseif ($triggered) { $markerOk = $true; $markerDetail = '无（标记被结果覆盖，但车机已执行）' }
+    else { $markerOk = $false; $markerDetail = '无：车机没有执行 loader' }
     [void]$checks.Add([ordered]@{ name = '引导脚本（LBA 0）'; ok = $loaderOk; detail = $loaderDetail })
     [void]$checks.Add([ordered]@{ name = 'LVM2 PV 元数据（LBA 1~20）'; ok = $pvOk; detail = $pvDetail })
     [void]$checks.Add([ordered]@{ name = 'root 代理脚本（LBA 131072）'; ok = $agentOk; detail = $agentDetail })
@@ -658,6 +734,7 @@ function Test-LvmUsb([int]$diskNum) {
     } else {
         [void]$checks.Add([ordered]@{ name = '车机执行记录（LBA 131328）'; ok = $false; detail = '空：车机还没有回写安装结果' })
     }
+    [void]$checks.Add([ordered]@{ name = '车机触发标记（LBA 131329）'; ok = $markerOk; detail = $markerDetail })
     $imageOk = $loaderOk -and $pvOk -and $agentOk -and $payloadOk -and $sizeOk
 
     if (-not $imageOk) {
@@ -674,18 +751,19 @@ function Test-LvmUsb([int]$diskNum) {
         } else {
             $verdict = '镜像完整，车机已执行但返回非 0（' + $first + '），请看下方日志。'
         }
+    } elseif ($loaderRan) {
+        $verdict = '镜像完整，车机已执行引导脚本（已拿到 root，LBA 131329 有 ''L'' 标记），但安装代理还没有写回结果 —— 可能还在安装（离线装 PlaidBox + 功能约 3~8 分钟）：保持 U 盘插着再等几分钟；若很久仍只有 ''L'' 标记，说明代理脚本中途失败，请把 U 盘插回电脑点「读取车机安装结果」保存日志反馈。'
     } else {
         $verdict = '镜像完整无误，但车机端没有任何执行记录 —— U 盘没问题，是车机没有触发。请确认：① 车机固件是 2026.26.300.12（200.x 旧固件没有 69-dm-lvm.rules，插上不会有任何反应）；② P 档驻车、屏幕亮着；③ U 盘直接插车机 USB 口（不要用 HUB），插上等 2 分钟。'
     }
 
     return [ordered]@{
         ok = $true; stage = 'done'; device = $diskNum
-        image_ok = $imageOk; triggered = $triggered
+        image_ok = $imageOk; foreign = $false; triggered = $triggered; loader_ran = $loaderRan
         verdict = $verdict; checks = @($checks.ToArray())
         status = $status; log = $logText
     }
 }
-
 function Invoke-WorkerLvm {
     $started = Get-Date
     $script:jobLogs = New-Object System.Collections.ArrayList
@@ -1544,7 +1622,7 @@ $("verifyBtn").onclick = async () => {
     if (!res.ok) { w.appendChild(el("div", "errbox", "校验失败：" + (res.error || "未知错误"))); return; }
     const verdict = String(res.verdict || "");
     let boxCls = "warnbox", prefix = "! ";
-    if (!res.image_ok) { boxCls = "errbox"; prefix = "✗ "; }
+    if (!res.image_ok && !res.foreign) { boxCls = "errbox"; prefix = "✗ "; }
     else if (res.triggered) {
       const first = (String(res.status || "").split("\n")[0] || "");
       const okRun = /rc=0\b/.test(first);

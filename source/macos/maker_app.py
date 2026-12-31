@@ -1002,7 +1002,7 @@ $("verifyBtn").onclick = async () => {
     if (!res.ok) { w.appendChild(el("div", "errbox", "校验失败：" + (res.error || "未知错误"))); return; }
     const verdict = String(res.verdict || "");
     let boxCls = "warnbox", prefix = "! ";
-    if (!res.image_ok) { boxCls = "errbox"; prefix = "✗ "; }
+    if (!res.image_ok && !res.foreign) { boxCls = "errbox"; prefix = "✗ "; }
     else if (res.triggered) {
       const first = (String(res.status || "").split("\n")[0] || "");
       const okRun = /rc=0\b/.test(first);
