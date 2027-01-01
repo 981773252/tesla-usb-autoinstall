@@ -78,7 +78,9 @@ grok_try(){
   [ -f /var/etc/grok-gw/sandbox-car-assist.vars ] || return 0
   if ping -c 1 -W 2 100.72.132.57 >/dev/null 2>&1; then
     log "Grok: 100.72.132.57 可达 → 启用车机 Grok 后端"
-    grep -q " /etc/sandbox.d/vars/car-assist.vars " /proc/mounts || mount --bind /var/etc/grok-gw/sandbox-car-assist.vars /etc/sandbox.d/vars/car-assist.vars
+    # 拷贝覆盖，不要 bind 挂载（bind 后 PlaidBox 同步 sandbox-vars 会 EBUSY 中止 → 商店/网页应用全挂）
+    grep -q " /etc/sandbox.d/vars/car-assist.vars " /proc/mounts 2>/dev/null && umount -l /etc/sandbox.d/vars/car-assist.vars 2>/dev/null
+    [ -d /etc/sandbox.d/vars ] && cp -f /var/etc/grok-gw/sandbox-car-assist.vars /etc/sandbox.d/vars/car-assist.vars 2>/dev/null && chmod 644 /etc/sandbox.d/vars/car-assist.vars 2>/dev/null
     [ -f /var/etc/features/grok ] || touch /var/etc/features/grok
     for k in FEATURE_enableGrokEarlyAccess FEATURE_enableGrokForcedOverride GUI_featureGrokEnabled GUI_wakeWordEnabled; do sdv "$k" true; done
     touch "$S/grok.on"
@@ -119,14 +121,18 @@ CORE_SIG=$( { cksum "$D/core.tar.gz" 2>/dev/null || wc -c < "$D/core.tar.gz" 2>/
 if [ "$(cat "$S/core.sig" 2>/dev/null)" != "$CORE_SIG" ]; then
   if [ -f "$S/core.sig" ] || [ -f "$S/installed.done" ]; then
     log ">>> 检测到 U 盘负载更新 → 重新释放 core、重试失败功能、更新 AllPlay"
-    tar -xzf "$D/core.tar.gz" -C / >> "$LOG" 2>&1 && log "  core 更新 ok" || log "  !! core 更新失败"
-    chmod 755 /home/tesla/*.sh /home/tesla/patches/* 2>/dev/null || true
-    rm -f "$S"/feat-*.fail "$S/03_features.done" "$S/05_allplay.done" "$S/07_persist.done" "$S/installed.done"
+    if tar -xzf "$D/core.tar.gz" -C / >> "$LOG" 2>&1; then
+      log "  core 更新 ok"
+      chmod 755 /home/tesla/*.sh /home/tesla/patches/* /home/tesla/lockmodel/* 2>/dev/null || true
+      rm -f "$S"/feat-*.fail "$S/03_features.done" "$S/05_allplay.done" "$S/07_persist.done" "$S/installed.done"
+      echo "$CORE_SIG" > "$S/core.sig" 2>/dev/null || true
+    else
+      log "  !! core 更新失败（U 盘负载可能不完整）→ 本次不记签名，下次插入 U 盘自动重试"
+    fi
   fi
-  echo "$CORE_SIG" > "$S/core.sig" 2>/dev/null || true
 fi
 
-# ---------- 已全部装完 → 只恢复 ----------
+# ---------- 已全部装完 → 补丁/挂载自检 + 只恢复 ----------
 if [ -f "$S/installed.done" ]; then
   want=$(want_mode); cur=$(cat "$S/mode" 2>/dev/null)
   if [ -n "$want" ] && [ "$want" != none ] && [ -f "$S/mode" ] && [ "$want" != "$cur" ]; then
@@ -134,17 +140,41 @@ if [ -f "$S/installed.done" ]; then
     if [ "$want" = sr ]; then to_sr; else to_models; fi
     echo "$want" > "$S/mode"
   fi
-  log "已安装完成 → 执行恢复（autorestore）"
-  grok_try
-  [ -f /home/tesla/autorestore.sh ] && sh /home/tesla/autorestore.sh
-  exit 0
+  # 每次插 U 盘都自检功能补丁：挂载丢失由紧随其后的 autorestore 补挂；
+  # 只有补丁字节未刷入/半刷（固件偏移不匹配，如 300.12 旧版漏刷）才自动重刷 03
+  bad=""
+  if [ -f "$MARK" ]; then
+    fst=$(sh "$MARK" feature status 2>&1)
+    for f in autoshift summon theater horn livecam-car; do
+      ln=$(printf '%s\n' "$fst" | grep "FEATURESTATE $f ")
+      case "$ln" in
+        *"未刷入"*|*"部分刷入"*|*"GUI=partial"*|*"服务端=partial"*) bad="$bad $f" ;;
+      esac
+    done
+  fi
+  if [ -n "$bad" ]; then
+    log ">>> 补丁自检：$bad 未生效（挂载丢失或固件偏移不匹配）→ 自动重新刷入补丁"
+    for f in $bad; do rm -f "$S/feat-$f.done" "$S/feat-$f.fail"; done
+    rm -f "$S/03_features.done"
+  else
+    log "已安装完成 → 执行恢复（autorestore）"
+    grok_try
+    [ -f /home/tesla/autorestore.sh ] && sh /home/tesla/autorestore.sh
+    exit 0
+  fi
 fi
 
 # ---------- 01 释放负载 ----------
 if [ ! -f "$S/01_extract.done" ]; then
   log ">>> [01] 释放安装负载到车机"
   mkdir -p /home/tesla /var/car-menu "$MM"
-  tar -xzf "$D/core.tar.gz" -C / && log "  core ok" || log "  !! core 解包失败"
+  if tar -xzf "$D/core.tar.gz" -C / >> "$LOG" 2>&1; then
+    log "  core ok"
+    echo "$CORE_SIG" > "$S/core.sig" 2>/dev/null || true
+  else
+    log "  !! core 解包失败（U 盘负载不完整），本次中止；重新插拔 U 盘会自动重试"
+    exit 4
+  fi
   tar -xzf "$D/apviz-models.tar.gz" -C /home/thirdparty && log "  apviz-models ok" || log "  !! 模型管理器解包失败"
   if [ "$INCLUDE_GROK" = 1 ] && [ -f "$D/grok-gw.tar.gz" ]; then
     mkdir -p /var/etc
@@ -195,30 +225,56 @@ if [ ! -f "$S/03_features.done" ]; then
       cp -a "$src" "/var/car-menu/$nm.patch" 2>/dev/null && log "  已生成补丁副本 $nm.patch" || log "  !! 无法生成 $nm.patch"
     fi
   done
+  # 按本车原厂库自动重定位功能补丁偏移（200.11 / 300.12 / 后续固件通用）：
+  # 用挂载命名空间读回本车 4 个原厂库 → relocate-sites 按符号+上下文签名算出补丁偏移 → 写 sites.conf
+  if [ -f /var/car-menu/relocate-sites ] && [ -f /var/car-menu/sites-reloc.txt ]; then
+    log "  --- 固件补丁偏移自动重定位 ---"
+    out=$(sh "$MARK" sitesreloc 2>&1); echo "$out"
+    case "$out" in
+      *"OK 已生成"*) log "  偏移表已按本车固件生成（$(cat /var/car-menu/sites-fw.version 2>/dev/null)）" ;;
+      *) log "  !! 自动重定位未成功，沿用原有偏移表（200.11 可用；300.12 等新固件未适配的功能会自动取消）" ;;
+    esac
+  else
+    log "  !! 未找到重定位器（旧版 core.tar.gz），使用 mark-apps.sh 内嵌 200.11 偏移表"
+  fi
+  # 固件版本变化（如 200.11 → 300.12 OTA）：/var 里的旧补丁副本属于旧固件，必须卸挂载并用本车原厂库重建
+  FWV="$(cat /etc/customer-version 2>/dev/null)"
+  if [ -n "$FWV" ] && [ "$FWV" != "$(cat /var/car-menu/patches.fwver 2>/dev/null)" ]; then
+    log "  固件版本 $(cat /var/car-menu/patches.fwver 2>/dev/null || echo 未知) → $FWV：重建补丁副本并重新刷入"
+    for d in /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0 /usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0 /usr/tesla/UI/lib/libQtCarUtils.so.1.0.0 /usr/tesla/UI/bin/QtCarServer /etc/sv/hermes-livestream/run; do
+      umount "$d" 2>/dev/null || umount -l "$d" 2>/dev/null
+    done
+    rm -f "$S"/feat-*.done "$S"/feat-*.fail
+    for pair in "libQtCarGUI.so.1.0.0:libGUI" "libQtCarVAPI.so.1.0.0:libVAPI" "libQtCarUtils.so.1.0.0:libUtils" "QtCarServer:QtCarServer"; do
+      sf=${pair%%:*}; nm=${pair##*:}
+      [ -f "/var/car-menu/stock/$sf" ] && cp -f "/var/car-menu/stock/$sf" "/var/car-menu/$nm.patch" 2>/dev/null && log "  已用原厂库重建 $nm.patch"
+    done
+    echo "$FWV" > /var/car-menu/patches.fwver 2>/dev/null || true
+  fi
   # 注意：fsdcontrol（FSD 控制权）已移除 —— 实测会导致 AP 无法使用，不再安装
   FT="autoshift summon sentry theater horn livecam-car"
   for f in $FT; do
     if [ -f "$S/feat-$f.done" ]; then log "  $f 已完成"; add_feat "$f"; continue; fi
-    if [ -f "$S/feat-$f.fail" ]; then log "  $f 之前失败已跳过"; continue; fi
     log "  --- feature $f on ---"
     out=$(sh "$MARK" feature "$f" on 2>&1)
     echo "$out"
     case "$out" in
       *"!!"*|*"已取消"*|*"未知功能"*)
-        log "  !! $f 未成功（可能固件不匹配，已跳过，不影响其它功能）"
+        log "  !! $f 未成功（固件未适配或刷入异常；不永久放弃，下次插入 U 盘会自动重试）"
         touch "$S/feat-$f.fail"
         continue ;;
     esac
+    rm -f "$S/feat-$f.fail"
     touch "$S/feat-$f.done"
     add_feat "$f"
     log "  OK $f"
   done
   # 远光灯（仅数据值）
-  if [ ! -f "$S/feat-highbeam.done" ] && [ ! -f "$S/feat-highbeam.fail" ]; then
+  if [ ! -f "$S/feat-highbeam.done" ]; then
     if sh "$MARK" highbeam on >/dev/null 2>&1; then
-      touch "$S/feat-highbeam.done"; add_feat highbeam; log "  OK highbeam"
+      rm -f "$S/feat-highbeam.fail"; touch "$S/feat-highbeam.done"; add_feat highbeam; log "  OK highbeam"
     else
-      touch "$S/feat-highbeam.fail"; log "  !! highbeam 未成功"
+      touch "$S/feat-highbeam.fail"; log "  !! highbeam 未成功（下次自动重试）"
     fi
   fi
   touch "$S/03_features.done"
