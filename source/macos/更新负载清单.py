@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """更新负载清单 payload_manifest.json。
 
-改了 payload/ 里的文件（比如 tesla-autoinstall/config 打开 FSD、换车型）后，
+改了 payload/ 里的文件（比如 tesla-autoinstall/config 打开 SR 显示增强、换车型）后，
 双击运行本脚本（或终端执行 python3 更新负载清单.py）重新生成清单，
 制作工具会按新清单逐文件校验。
 """
