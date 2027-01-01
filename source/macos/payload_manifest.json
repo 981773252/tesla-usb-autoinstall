@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "created_at": "2027-01-01 20:08:00",
+  "created_at": "2027-01-01 20:25:00",
   "total_bytes": 366653520,
   "files": {
     "README.txt": {
@@ -52,8 +52,8 @@
       "sha256": "9a6ab5ea42194c73586acd64ff53aa4e48e9aee30af907c174be14f0113bac88"
     },
     "tesla-autoinstall/run.sh": {
-      "size": 18396,
-      "sha256": "66bee5a8db2a3dfa9036a8c494d6f6d9515bb2d36896ca9eb7f498f351a40f9a"
+      "size": 18913,
+      "sha256": "d9debf4e22880227626bac5b0109d6aa22e3ac3847bc35f0bd713f699a81f2b2"
     }
   }
 }
