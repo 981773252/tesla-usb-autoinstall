@@ -346,10 +346,7 @@ if [ "$INCLUDE_ALLPLAY" = 1 ] && [ ! -f "$S/05_allplay.done" ]; then
   APT=$(allplay_tar)
   if [ -f "$APT" ]; then
     log "  AllPlay 部署包：$(basename "$APT")"
-    mkdir -p /sys/fs/cgroup/memory/allplay
-    echo 2147483648 > /sys/fs/cgroup/memory/allplay/memory.memsw.limit_in_bytes 2>/dev/null
-    echo 2147483648 > /sys/fs/cgroup/memory/allplay/memory.limit_in_bytes 2>/dev/null
-    echo $$ > /sys/fs/cgroup/memory/allplay/cgroup.procs 2>/dev/null
+    # 已在顶部逃逸到根 cgroup；不再套回 memory/allplay 嵌套子桶（会重新受限导致 CarPlay OOM 黑屏）
     log "  AllPlay 部署包已就位，统一由 autorestore 启动（避免重复重启 UI）"
   else
     log "  !! 缺少 allplay 部署包 ($APT)"
