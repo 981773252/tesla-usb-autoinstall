@@ -1121,21 +1121,21 @@ def _lvm_sha256_file(path) -> str:
     return h.hexdigest()
 
 
-def lvm_build_payload_tar(pb_dir, payload_dir, out_tar) -> int:
-    """把 PlaidBox 离线安装器（已打本地离线补丁）+ payload/ 打包成扁平 tar（供车机 tar -xf 按名解出）。"""
+def lvm_build_payload_tar(pb_dir, payload_dir, out_tar, atom_dir=None) -> int:
+    """把 PlaidBox 离线安装器（已打本地离线补丁）+ 功能负载打包成扁平 tar。
+
+    atom_dir 非空时走「阿童木 300.12 补丁盘」：只带 atom30012/run.sh（75 条补丁）
+    与 README.txt，不含 167MB core.tar.gz，负载约 40KB，小容量 U 盘即可制作。
+    """
     import io
     import tarfile
     from pathlib import Path as _P
 
     pb_dir = _P(pb_dir)
-    payload_dir = _P(payload_dir)
     install_src = (pb_dir / "install.sh").read_text(encoding="utf-8")
     if install_src.count(LVM_INSTALL_PATCH_OLD) != 1:
         raise RuntimeError("PlaidBox install.sh 结构与预期不符，无法生成本地离线版本")
     patched = install_src.replace(LVM_INSTALL_PATCH_OLD, LVM_INSTALL_PATCH_NEW).encode("utf-8")
-    auto = payload_dir / "tesla-autoinstall"
-    if not (auto.is_dir() and (auto / "run.sh").is_file()):
-        raise RuntimeError("payload/tesla-autoinstall 负载不完整（缺少 run.sh）")
     with tarfile.open(out_tar, "w") as tf:
         def add_bytes(name, data, mode):
             ti = tarfile.TarInfo(name)
@@ -1147,11 +1147,24 @@ def lvm_build_payload_tar(pb_dir, payload_dir, out_tar) -> int:
         add_bytes("install.sh", patched, 0o755)
         add_bytes("bundle.tar.gz", (pb_dir / "pb_bundle.tar.gz").read_bytes(), 0o644)
         add_bytes("bundle.tar.gz.sig", (pb_dir / "pb_bundle.tar.gz.sig").read_bytes(), 0o644)
-        readme = payload_dir / "README.txt"
-        if readme.is_file():
-            tf.add(readme, arcname="README.txt")
-        for item in sorted(auto.iterdir()):
-            tf.add(item, arcname=item.name)
+        if atom_dir:
+            atom = _P(atom_dir)
+            run_sh = atom / "run.sh"
+            if not run_sh.is_file():
+                raise RuntimeError("阿童木 300.12 资产不完整（缺少 atom30012/run.sh）")
+            add_bytes("README.txt", (atom / "README.txt").read_bytes() if (atom / "README.txt").is_file()
+                      else b"ATOM30012\n", 0o644)
+            add_bytes("run.sh", run_sh.read_bytes(), 0o755)
+        else:
+            payload_dir = _P(payload_dir)
+            auto = payload_dir / "tesla-autoinstall"
+            if not (auto.is_dir() and (auto / "run.sh").is_file()):
+                raise RuntimeError("payload/tesla-autoinstall 负载不完整（缺少 run.sh）")
+            readme = payload_dir / "README.txt"
+            if readme.is_file():
+                tf.add(readme, arcname="README.txt")
+            for item in sorted(auto.iterdir()):
+                tf.add(item, arcname=item.name)
     return os.path.getsize(out_tar)
 
 
@@ -1210,7 +1223,9 @@ def cmd_make_lvm(args) -> dict:
     """2026.26.300.12 专用：整盘 raw 写入 LVM 触发镜像（基底 PV + loader + agent + 离线负载）。仅 macOS 版工具使用。"""
     import re as _re
 
-    result = {"ok": False, "op": "make_lvm", "mode": "lvm", "stage": "init", "started_at": now_iso()}
+    atom_dir = getattr(args, "atom_dir", "") or ""
+    mode = "atom" if atom_dir else "lvm"
+    result = {"ok": False, "op": "make_lvm", "mode": mode, "stage": "init", "started_at": now_iso()}
     _progress_file = getattr(args, "progress_file", "") or ""
 
     def prog(stage: str, message: str = ""):
@@ -1251,8 +1266,9 @@ def cmd_make_lvm(args) -> dict:
         tar_path = work / "lvm_payload.tar"
         image_path = work / "lvm_image.img"
 
-        prog("payload", "正在打包离线安装负载（PlaidBox 离线包 + 车机功能负载，约 350MB）…")
-        payload_bytes = lvm_build_payload_tar(pb_dir, payload_dir, tar_path)
+        prog("payload", ("正在打包阿童木 300.12 补丁负载（75 条补丁，约 40KB）…" if atom_dir
+                         else "正在打包离线安装负载（PlaidBox 离线包 + 车机功能负载，约 350MB）…"))
+        payload_bytes = lvm_build_payload_tar(pb_dir, payload_dir, tar_path, atom_dir or None)
         result["payload_bytes"] = payload_bytes
 
         prog("image", "正在组装 LVM 触发镜像（128MiB PV 基底 + loader + agent + 负载）…")
@@ -1329,7 +1345,9 @@ def cmd_make_lvm(args) -> dict:
         prog("eject", "正在弹出 U 盘…")
         subprocess.run(["diskutil", "eject", device], capture_output=True, timeout=60)
         result.update(ok=True, stage="done", finished_at=now_iso(),
-                      message="制作完成：2026.26.300.12 LVM 离线安装盘（已回读校验）。车机 P 档插上等 1~2 分钟自动安装")
+                      message=("制作完成：阿童木 300.12 补丁盘（75 条，已回读校验）。车机 P 档插上等 1~2 分钟自动刷入"
+                               if atom_dir else
+                               "制作完成：2026.26.300.12 LVM 离线安装盘（已回读校验）。车机 P 档插上等 1~2 分钟自动安装"))
         return result
     except subprocess.TimeoutExpired:
         return fail(result.get("stage", "timeout"), "操作超时")
@@ -1659,7 +1677,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_lvm.add_argument("--device", required=True)
     p_lvm.add_argument("--base", required=True, help="lvm/base_128m.img.gz")
     p_lvm.add_argument("--pb-dir", required=True, help="lvm/pb（PlaidBox 离线安装器与签名包）")
-    p_lvm.add_argument("--payload-dir", required=True, help="payload/（车机功能负载）")
+    p_lvm.add_argument("--payload-dir", default="", help="payload/（车机功能负载；atom 模式可省略）")
+    p_lvm.add_argument("--atom-dir", default="", help="atom30012/（阿童木 300.12 补丁模式）")
     p_lvm.add_argument("--work-dir", required=True, help="临时/工作目录（打包 tar 与镜像）")
     p_lvm.add_argument("--confirm-phrase", default="")
     p_lvm.add_argument("--progress-file", default="")
