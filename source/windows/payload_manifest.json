@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "created_at": "2027-01-01 20:08:00",
+  "created_at": "2027-01-01 20:55:00",
   "total_bytes": 366653520,
   "files": {
     "README.txt": {
@@ -16,8 +16,8 @@
       "sha256": "8dbf8064bcf9048618ee67c8424254478947ce338dc8e481caee59a8817c28db"
     },
     "tesla-autoinstall/core.tar.gz": {
-      "size": 168090437,
-      "sha256": "a295fc01231bcfea5294491ac7fc3f552ed82882b394436e26f789fffa2315a4"
+      "size": 168081713,
+      "sha256": "bd21504b45d0a78fb2cb1887eb40a532e5114b63e89fef756faa74a7916afe91"
     },
     "tesla-autoinstall/packs/dff5fb2195f23bb6e65d4187-c87b77f9.zip": {
       "size": 164854265,
