@@ -37,6 +37,7 @@ LVM_BASE_BYTES = 128 * 1024 * 1024
 ATOM_DIR = BASE / "atom30012"
 ATOM_RUN_SH = ATOM_DIR / "run.sh"
 ATOM_PATCH_JSON = ATOM_DIR / "patches_300_12.json"
+ATOM_PATCH_SH = ATOM_DIR / "atom_patches.sh"
 BACKUP_ROOT = BASE / "backups"
 HELPER = BASE / "helper.py"
 
@@ -50,7 +51,7 @@ MAX_DISK_BYTES = 512 * 1024 ** 3
 JOB_LOCK = threading.Lock()
 JOB = {
     "state": "idle",          # idle | running | done | error
-    "mode": "n2",             # n2 = 旧固件 N-2 方式 | lvm = 300.12 LVM 全量安装 | atom = 阿童木 300.12 补丁盘
+    "mode": "n2",             # n2 = 旧固件 N-2 方式 | lvm = 300.12 LVM 全量安装 | atom = 阿童木 300.12 完整补丁盘（商店+AllPlay+75条补丁）
     "job_id": "",
     "device_id": "",
     "device_name": "",
@@ -110,15 +111,16 @@ def lvm_info(payload_bytes: int) -> dict:
 
 
 def atom_info() -> dict:
-    """阿童木 300.12 补丁盘资产检查与容量估算（负载约 40KB，不含 167MB 核心包）。"""
-    missing = [x.name for x in (ATOM_RUN_SH, ATOM_PATCH_JSON, LVM_BASE_GZ,
-                                LVM_PB_DIR / "install.sh", LVM_PB_DIR / "pb_bundle.tar.gz",
-                                LVM_PB_DIR / "pb_bundle.tar.gz.sig") if not x.is_file()]
+    """阿童木 300.12 完整补丁盘资产检查与容量估算（Box 商店 + AllPlay + 全套功能 + 75 条补丁）。"""
+    li = lvm_info(payload_info().get("bytes") or 0)
+    if not li.get("ok"):
+        return {"ok": False, "error": "缺少 300.12 完整负载：" + (li.get("error") or ""),
+                "need_bytes": 0, "need_human": "?"}
+    missing = [x.name for x in (ATOM_PATCH_SH, ATOM_RUN_SH, ATOM_PATCH_JSON) if not x.is_file()]
     if missing:
         return {"ok": False, "error": "缺少阿童木 300.12 资产：" + "、".join(missing), "need_bytes": 0, "need_human": "?"}
-    need = LVM_BASE_BYTES + 16 * 1024 * 1024
-    return {"ok": True, "error": "", "patches": 75, "need_bytes": need,
-            "need_human": human_bytes(need), "est_bytes": LVM_BASE_BYTES + 1024 * 1024}
+    return {"ok": True, "error": "", "patches": 75, "need_bytes": li["need_bytes"],
+            "need_human": li["need_human"], "est_bytes": li["est_bytes"]}
 
 
 def list_devices(payload_bytes: int, mode: str = ""):
@@ -130,7 +132,7 @@ def list_devices(payload_bytes: int, mode: str = ""):
     out = []
     n2_need = payload_bytes + 96 * 1024 * 1024 if payload_bytes else 0
     lvm_need = LVM_BASE_BYTES + payload_bytes + 24 * 1024 * 1024 if payload_bytes else 0
-    need = (LVM_BASE_BYTES + 16 * 1024 * 1024) if str(mode).lower() == "atom" else max(n2_need, lvm_need)
+    need = max(n2_need, lvm_need)
     for d in devices:
         size = int(d.get("size_bytes") or 0)
         reasons = []
@@ -299,16 +301,15 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
                 "--progress-file", str(progress_file),
                 "--result-file", str(result_file),
             ]
+            payload_arg = (stage_dir / "payload") if stage_dir is not None else PAYLOAD_DIR
+            if stage_dir is not None:
+                _stage_copy_tree(PAYLOAD_DIR, payload_arg)
+            args += ["--payload-dir", str(payload_arg)]
             if mode == "atom":
                 atom_arg = (stage_dir / "atom") if stage_dir is not None else ATOM_DIR
                 if stage_dir is not None:
                     _stage_copy_tree(ATOM_DIR, atom_arg)
                 args += ["--atom-dir", str(atom_arg)]
-            else:
-                payload_arg = (stage_dir / "payload") if stage_dir is not None else PAYLOAD_DIR
-                if stage_dir is not None:
-                    _stage_copy_tree(PAYLOAD_DIR, payload_arg)
-                args += ["--payload-dir", str(payload_arg)]
         else:
             if stage_dir is not None:
                 payload_arg = stage_dir / "payload"
@@ -335,10 +336,9 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
         with JOB_LOCK:
             JOB["stage"] = "precheck"
             JOB["mode"] = mode
-            label = {"lvm": "300.12 LVM", "atom": "阿童木 300.12 补丁盘"}.get(mode, "N-2 旧固件")
-            JOB["message"] = ("正在打包补丁负载并准备管理员授权…" if mode == "atom" else
-                              ("正在打包 LVM 离线镜像并准备管理员授权…" if mode == "lvm"
-                               else "正在校验负载与准备管理员授权…"))
+            label = {"lvm": "300.12 LVM", "atom": "阿童木 300.12 完整补丁盘"}.get(mode, "N-2 旧固件")
+            JOB["message"] = (("正在打包 LVM 离线镜像" + ("（含 75 条阿童木补丁）" if mode == "atom" else "") + "并准备管理员授权…") if mode in ("lvm", "atom")
+                              else "正在校验负载与准备管理员授权…")
             JOB["logs"].append(f"{time.strftime('%H:%M:%S')}  [{label}] 开始制作 {device.get('name')}（{device.get('id')}），请在弹出的授权窗口允许")
         rc, message = usb_core.run_privileged_helper(args, timeout=1800)
         result = None
@@ -365,7 +365,7 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
                 JOB.update(state="done", stage="done", message=result.get("message") or "制作完成",
                            result=result, error="", finished_at=time.time())
             if mode in ("lvm", "atom"):
-                _append_log(("制作完成：阿童木 300.12 补丁盘" if mode == "atom" else "制作完成：LVM 镜像") +
+                _append_log(("制作完成：阿童木 300.12 完整补丁盘（商店 + AllPlay + 75 条补丁）" if mode == "atom" else "制作完成：LVM 镜像") +
                             " " + str(result.get("image_bytes")) + " 字节（负载 " +
                             str(result.get("payload_bytes")) + " 字节），回读校验 " +
                             ("通过" if result.get("readback_ok") else "未知"))
@@ -596,7 +596,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   <div class="tabs">
     <button class="tab on" id="tabN2" type="button"><b>旧固件 · 2026.26.200.11</b><span>N-2 扇区方式 · U 盘做成 FAT32 安装盘（已验证）</span></button>
     <button class="tab" id="tabLvm" type="button"><b>新固件 · 2026.26.300.12</b><span>LVM 触发方式 · 整盘镜像（先装 PlaidBox 再装全部功能）</span></button>
-    <button class="tab" id="tabAtom" type="button"><b>阿童木 · 300.12 补丁盘</b><span>75 条功能补丁 · 逐点校验 + 失败自动回滚 · 小 U 盘即可</span></button>
+    <button class="tab" id="tabAtom" type="button"><b>阿童木 · 300.12 完整补丁盘</b><span>Box 商店 + AllPlay + 全套功能 + 75 条阿童木补丁</span></button>
   </div>
 
   <div class="grid">
@@ -668,19 +668,19 @@ PAGE_HTML = r"""<!DOCTYPE html>
 
       <div class="panel" id="panelAtom">
         <div class="card" id="atomCard">
-          <h2>开始制作（阿童木 · 2026.26.300.12 补丁盘）</h2>
+          <h2>开始制作（阿童木 · 2026.26.300.12 完整补丁盘）</h2>
           <div class="warnbox">
-            参考 <b>aa8673045-lang/tesla-infoz-30012-revive</b> 的刷入方式：把 cos003 移植的 <b>75 条 300.12 功能补丁</b>（自动换挡 / TLSSC / 摄像头 / 剧场视频 / 召唤 1000m / 副驾出风）固化为离线 U 盘。<br>
-            ① 复用已验证的 300.12 LVM 触发链，整盘写入约 <span id="atomNeed">…</span> 镜像（不用 167MB 核心包，小 U 盘即可）；<br>
-            ② 车机端先<b>全量 od 逐条校验</b>，任一不符整批中止；逐条 dd 写入并<b>立刻回读</b>，失败当场逆序回滚；<br>
-            ③ 全通过才 bind 挂载 4 个库并重启 qtcar 三服务，同时写入配套 sdv 与哨兵录像标志。<br>
+            和「300.12 LVM 触发方式」<b>完全同一套完整负载</b>（Box 商店 + AllPlay 无线 CarPlay + 全套功能/图标/模型），额外叠加 <b>aa8673045-lang/tesla-infoz-30012-revive</b> 的 <b>75 条 300.12 功能补丁</b>（cos003 移植表：自动换挡 / TLSSC / 摄像头 / 剧场视频 / 召唤 1000m / 副驾出风）。<br>
+            ① 复用已验证的 300.12 LVM 触发链，整盘写入约 <span id="atomNeed">…</span> 镜像（建议 1GB 以上 U 盘）；<br>
+            ② 标准流程装完 Box 商店 / AllPlay / 功能后，阶段 03.5 把 75 条补丁<b>逐条 od 校验 → dd 写入 → 立刻回读</b>，与标准补丁偏移冲突的条目自动跳过，不中止整套安装；<br>
+            ③ bind 挂载与 UI 重启统一由 autorestore 在最后<b>只执行一次</b>（避免反复 T 标），并已加入根 cgroup 逃逸（修 AllPlay 黑屏）。<br>
             U 盘原有分区和文件<b>全部消失</b>，制作需管理员授权。
           </div>
           <label class="check" id="atomConfirmWrap">
             <input type="checkbox" id="atomConfirmChk">
-            <span>我确认已选中的 U 盘里没有需要保留的数据，同意整盘清空并写入阿童木 300.12 补丁盘</span>
+            <span>我确认已选中的 U 盘里没有需要保留的数据，同意整盘清空并写入阿童木 300.12 完整补丁盘</span>
           </label>
-          <button class="btn primary" id="atomMakeBtn" disabled>开始制作（阿童木 300.12 补丁盘）</button>
+          <button class="btn primary" id="atomMakeBtn" disabled>开始制作（阿童木 300.12 完整补丁盘）</button>
           <div id="atomProgressWrap" class="progress" style="display:none">
             <div class="stages" id="atomStages"></div>
             <div class="msg" id="atomStageMsg"></div>
@@ -888,11 +888,11 @@ function renderJobLvmMode(job, m) {
     const wrap = P("ResultWrap");
     wrap.innerHTML = "";
     const box = el("div", "okbox");
-    box.innerHTML = "<b>✓ " + (isAtom ? "阿童木 300.12 补丁盘（75 条）" : "2026.26.300.12 LVM 离线安装盘") + "制作完成（已回读校验）</b><br>" +
+    box.innerHTML = "<b>✓ " + (isAtom ? "阿童木 300.12 完整补丁盘（Box 商店 + AllPlay + 75 条补丁）" : "2026.26.300.12 LVM 离线安装盘") + "制作完成（已回读校验）</b><br>" +
       "整盘镜像 " + ((r.image_bytes || 0) / 1048576).toFixed(0) + " MB（PV 基底 128MB + 离线负载 " + ((r.payload_bytes || 0) / 1048576).toFixed(2) + " MB）<br>" +
       "负载落点：LBA " + (r.payload_lba ?? "-") + " · 状态扇区 LBA " + (r.status_lba ?? "-") + " · 日志 LBA " + (r.log_lba ?? "-") + "<br>" +
       "镜像 SHA-256：" + String(r.image_sha256 || "").slice(0, 16) + "…（回读一致）<br><br>" +
-      "<b>下一步：</b>拔下 U 盘 → 车机 P 档驻车、屏幕亮着 → 直接插上 U 盘（不用拔出）→ 等 1~2 分钟自动" + (isAtom ? "刷入（日志出现 ATOM30012_OK 75/75 即成功）" : "安装（屏幕会弹 PlaidBox 安装进度）") + " → 拔下 U 盘插回电脑，点「读取车机" + (isAtom ? "刷入" : "安装") + "结果」看日志。";
+      "<b>下一步：</b>拔下 U 盘 → 车机 P 档驻车、屏幕亮着 → 直接插上 U 盘（不用拔出）→ 等 1~2 分钟自动安装（屏幕会弹 PlaidBox 安装进度）" + (isAtom ? "，车机日志出现 ATOM30012_DONE 即补丁叠加完成" : "") + " → 装完拔下 U 盘插回电脑，点「读取车机安装结果」看日志。";
     wrap.appendChild(box);
     const row = el("div", "row");
     row.style.marginTop = "10px";
@@ -1004,7 +1004,7 @@ async function fetchState() {
     atom = s.atom || {ok: false};
     atomOk = !!atom.ok;
     $("atomNeed").textContent = atom.ok ? atom.need_human : "?";
-    $("kvAtom").textContent = atom.ok ? ("可用 · 75 条补丁 · 镜像约 " + atom.need_human) : (atom.error || "不可用");
+    $("kvAtom").textContent = atom.ok ? ("可用 · 商店 + AllPlay + 75 条补丁 · 镜像约 " + atom.need_human) : (atom.error || "不可用");
     $("platInfo").textContent = "本机：" + (s.platform || "") + " · " + (s.elevation || "");
     const key = JSON.stringify(s.devices.map(d => [d.id, d.size_bytes, d.mounted, d.can_make]));
     if (key !== lastKey) {
@@ -1041,7 +1041,7 @@ $("atomMakeBtn").onclick = async () => {
   if (!selected) return;
   const dev = devices.find(d => d.id === selected);
   if (!dev) return;
-  if (!confirm("即将把整盘清空写入「阿童木 300.12 补丁盘」：\n" + dev.name + "（" + dev.size_human + "，" + dev.id + "）\n\n确定继续制作吗？")) return;
+  if (!confirm("即将把整盘清空写入「阿童木 300.12 完整补丁盘（Box 商店 + AllPlay + 75 条补丁）」：\n" + dev.name + "（" + dev.size_human + "，" + dev.id + "）\n\n确定继续制作吗？")) return;
   $("atomMakeBtn").disabled = true;
   try {
     const res = await fetch("/api/make", { method: "POST", headers: {"Content-Type": "application/json"},
