@@ -155,9 +155,87 @@ def build(patches: list[dict]) -> str:
     return "\n".join(L) + "\n"
 
 
+# 与标准离线安装流程共用的补丁副本目录（autorestore.sh 从这里 bind 挂载到 /usr/tesla/UI）
+OVERLAY_FILES = {
+    "libQtCarGUI.so.1.0.0": "/var/car-menu/libGUI.patch",
+    "libQtCarVAPI.so.1.0.0": "/var/car-menu/libVAPI.patch",
+    "libQtCarUtils.so.1.0.0": "/var/car-menu/libUtils.patch",
+    "QtCarServer": "/var/car-menu/QtCarServer.patch",
+}
+STOCK_SRC = {
+    "libQtCarGUI.so.1.0.0": "/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0",
+    "libQtCarVAPI.so.1.0.0": "/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0",
+    "libQtCarUtils.so.1.0.0": "/usr/tesla/UI/lib/libQtCarUtils.so.1.0.0",
+    "QtCarServer": "/usr/tesla/UI/bin/QtCarServer",
+}
+
+
+def build_overlay(patches: list[dict]) -> str:
+    """生成叠加到标准 300.12 完整安装流程的补丁脚本。
+
+    只把 75 条字节补丁刷进 /var/car-menu/*.patch 副本，不做 bind / 不重启 UI：
+    bind 挂载与单次 UI 重启统一由 autorestore.sh 完成（避免多次 T 标）。
+    若某条偏移与标准功能补丁重叠导致 old/new 都不匹配，只记 CONFLICT 跳过该条，
+    不回滚、不中止整套安装。
+    """
+    L = []
+    a = L.append
+    a("#!/bin/sh")
+    a("# ATOM30012 overlay · 75 条 300.12 功能补丁，叠加到标准 Box 商店 + AllPlay 完整安装流程")
+    a("# 改编自 aa8673045-lang/tesla-infoz-30012-revive/scripts/apply-30012-patches.py")
+    a("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    a("export PATH")
+    a("LOG=/tmp/atom30012.log")
+    a(": > \"$LOG\"")
+    a("say(){ echo \"[ATOM30012] $*\" | tee -a \"$LOG\"; }")
+    a("getb(){ od -An -tx1 -j \"$2\" -N \"$3\" \"$1\" 2>/dev/null | tr -d ' \\n'; echo; }")
+    a("hex2esc(){ echo \"$1\" | sed 's/../\\\\x&/g'; }")
+    a("putb(){ printf '%b' \"$(hex2esc \"$4\")\" | dd of=\"$1\" bs=1 seek=\"$2\" conv=notrunc status=none 2>/dev/null; }")
+    a("for _cg in /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/memory/cgroup.procs /sys/fs/cgroup/memory/tasks; do")
+    a("  [ -w \"$_cg\" ] && echo $$ > \"$_cg\" 2>/dev/null || true")
+    a("done")
+    a("[ -e /sys/kernel/security/xpin/enforce ] && echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || true")
+    a("say '=== ATOM30012 overlay 开始（Box 商店 + AllPlay + 75 条补丁）==='")
+    a("mkdir -p /var/car-menu")
+    for f, copy in OVERLAY_FILES.items():
+        stock = "/var/car-menu/stock/" + f
+        src = STOCK_SRC[f]
+        a("if [ ! -f %s ]; then" % sh_quote(copy))
+        a("  if [ -f %s ]; then cp -f %s %s; else cp -f %s %s; fi" % (
+            sh_quote(stock), sh_quote(stock), sh_quote(copy), sh_quote(src), sh_quote(copy)))
+        a("  chmod 644 %s 2>/dev/null || true" % sh_quote(copy))
+        a("fi")
+    a("APPLIED=0; ALREADY=0; CONFLICT=0; VERIFY_BAD=0")
+    a("apply_one(){")
+    a("  id=$1; c=$2; o=$3; old=$4; new=$5")
+    a("  lo=${#old}; ln=${#new}; lob=$((lo/2)); lnb=$((ln/2)); if [ $lnb -gt $lob ]; then spanb=$lnb; else spanb=$lob; fi")
+    a("  g=$(getb \"$c\" \"$o\" \"$spanb\")")
+    a("  newp=$(printf '%s' \"$g\" | cut -c1-$ln)")
+    a("  if [ \"$newp\" = \"$new\" ]; then ALREADY=$((ALREADY+1)); return 0; fi")
+    a("  oldp=$(printf '%s' \"$g\" | cut -c1-$lo)")
+    a("  if [ \"$oldp\" != \"$old\" ]; then say \"CONFLICT $id got=$g（标准功能补丁已改此位，跳过）\"; CONFLICT=$((CONFLICT+1)); return 0; fi")
+    a("  putb \"$c\" \"$o\" \"$lnb\" \"$new\"")
+    a("  g2=$(getb \"$c\" \"$o\" \"$lnb\")")
+    a("  if [ \"$g2\" != \"$new\" ]; then say \"VERIFY-FAIL $id got=$g2\"; putb \"$c\" \"$o\" \"$lnb\" \"$old\"; VERIFY_BAD=$((VERIFY_BAD+1)); return 0; fi")
+    a("  APPLIED=$((APPLIED+1))")
+    a("  return 0")
+    a("}")
+    for i, p in enumerate(patches):
+        copy = OVERLAY_FILES[p["file"]]
+        a("apply_one %s %s %d %s %s" % (
+            sh_quote("%s#%d" % (p["group"], i)), sh_quote(copy), p["off"],
+            p["old"].lower(), p["new"].lower()))
+    a("say \"ATOM30012_DONE applied=$APPLIED already=$ALREADY conflict=$CONFLICT verify_fail=$VERIFY_BAD total=%d\"" % len(patches))
+    if patches:
+        a("[ $VERIFY_BAD = 0 ] || exit 5")
+    a("exit 0")
+    return "\n".join(L) + "\n"
+
+
 def main() -> int:
     src = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "patches_300_12.json"
     out = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE / "run.sh"
+    overlay = Path(sys.argv[3]) if len(sys.argv) > 3 else out.parent / "atom_patches.sh"
     raw = src.read_bytes()
     sha = hashlib.sha256(raw).hexdigest()
     if sha != EXPECT_SHA256:
@@ -171,6 +249,9 @@ def main() -> int:
     script = build(patches)
     out.write_text(script, encoding="utf-8")
     print(f"OK: {out}（{len(script)} 字节，{len(patches)} 条补丁）")
+    overlay_script = build_overlay(patches)
+    overlay.write_text(overlay_script, encoding="utf-8")
+    print(f"OK: {overlay}（{len(overlay_script)} 字节，叠加版 75 条）")
     return 0
 
 
