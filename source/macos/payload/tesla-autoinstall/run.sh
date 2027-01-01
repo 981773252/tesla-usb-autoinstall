@@ -252,7 +252,7 @@ if [ ! -f "$S/03_features.done" ]; then
     for d in /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0 /usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0 /usr/tesla/UI/lib/libQtCarUtils.so.1.0.0 /usr/tesla/UI/bin/QtCarServer /etc/sv/hermes-livestream/run; do
       umount "$d" 2>/dev/null || umount -l "$d" 2>/dev/null
     done
-    rm -f "$S"/feat-*.done "$S"/feat-*.fail
+    rm -f "$S"/feat-*.done "$S"/feat-*.fail "$S/atom_patches.done"
     for pair in "libQtCarGUI.so.1.0.0:libGUI" "libQtCarVAPI.so.1.0.0:libVAPI" "libQtCarUtils.so.1.0.0:libUtils" "QtCarServer:QtCarServer"; do
       sf=${pair%%:*}; nm=${pair##*:}
       [ -f "/var/car-menu/stock/$sf" ] && cp -f "/var/car-menu/stock/$sf" "/var/car-menu/$nm.patch" 2>/dev/null && log "  已用原厂库重建 $nm.patch"
@@ -286,6 +286,14 @@ if [ ! -f "$S/03_features.done" ]; then
     fi
   fi
   touch "$S/03_features.done"
+fi
+
+# ---------- 03.5 阿童木 300.12 75 条补丁叠加（仅「阿童木完整补丁盘」U 盘带 atom_patches.sh 时执行） ----------
+# 写入 /var/car-menu/*.patch 副本；bind 挂载与单次 UI 重启统一交给 autorestore.sh
+if [ -f "$D/atom_patches.sh" ] && [ ! -f "$S/atom_patches.done" ]; then
+  log ">>> [03.5] 阿童木 300.12 补丁叠加（75 条，与 Box 商店/AllPlay 共存）"
+  sh "$D/atom_patches.sh" 2>&1 | tee -a "$LOG" | tail -20
+  touch "$S/atom_patches.done"
 fi
 
 # ---------- 04 车辆模型管理器 / SR 显示增强 ----------
