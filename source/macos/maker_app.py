@@ -34,6 +34,9 @@ LVM_DIR = BASE / "lvm"
 LVM_BASE_GZ = LVM_DIR / "base_128m.img.gz"
 LVM_PB_DIR = LVM_DIR / "pb"
 LVM_BASE_BYTES = 128 * 1024 * 1024
+ATOM_DIR = BASE / "atom30012"
+ATOM_RUN_SH = ATOM_DIR / "run.sh"
+ATOM_PATCH_JSON = ATOM_DIR / "patches_300_12.json"
 BACKUP_ROOT = BASE / "backups"
 HELPER = BASE / "helper.py"
 
@@ -47,7 +50,7 @@ MAX_DISK_BYTES = 512 * 1024 ** 3
 JOB_LOCK = threading.Lock()
 JOB = {
     "state": "idle",          # idle | running | done | error
-    "mode": "n2",             # n2 = 旧固件 N-2 方式 | lvm = 2026.26.300.12 LVM 方式
+    "mode": "n2",             # n2 = 旧固件 N-2 方式 | lvm = 300.12 LVM 全量安装 | atom = 阿童木 300.12 补丁盘
     "job_id": "",
     "device_id": "",
     "device_name": "",
@@ -106,7 +109,19 @@ def lvm_info(payload_bytes: int) -> dict:
             "need_human": human_bytes(est), "est_bytes": est}
 
 
-def list_devices(payload_bytes: int):
+def atom_info() -> dict:
+    """阿童木 300.12 补丁盘资产检查与容量估算（负载约 40KB，不含 167MB 核心包）。"""
+    missing = [x.name for x in (ATOM_RUN_SH, ATOM_PATCH_JSON, LVM_BASE_GZ,
+                                LVM_PB_DIR / "install.sh", LVM_PB_DIR / "pb_bundle.tar.gz",
+                                LVM_PB_DIR / "pb_bundle.tar.gz.sig") if not x.is_file()]
+    if missing:
+        return {"ok": False, "error": "缺少阿童木 300.12 资产：" + "、".join(missing), "need_bytes": 0, "need_human": "?"}
+    need = LVM_BASE_BYTES + 16 * 1024 * 1024
+    return {"ok": True, "error": "", "patches": 75, "need_bytes": need,
+            "need_human": human_bytes(need), "est_bytes": LVM_BASE_BYTES + 1024 * 1024}
+
+
+def list_devices(payload_bytes: int, mode: str = ""):
     try:
         devices = usb_core.enumerate_devices()
         error = ""
@@ -115,7 +130,7 @@ def list_devices(payload_bytes: int):
     out = []
     n2_need = payload_bytes + 96 * 1024 * 1024 if payload_bytes else 0
     lvm_need = LVM_BASE_BYTES + payload_bytes + 24 * 1024 * 1024 if payload_bytes else 0
-    need = max(n2_need, lvm_need)
+    need = (LVM_BASE_BYTES + 16 * 1024 * 1024) if str(mode).lower() == "atom" else max(n2_need, lvm_need)
     for d in devices:
         size = int(d.get("size_bytes") or 0)
         reasons = []
@@ -266,27 +281,34 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
     tailer = threading.Thread(target=_tail_progress, args=(progress_file, stop_event), daemon=True)
     tailer.start()
     try:
-        if mode == "lvm":
+        if mode in ("lvm", "atom"):
             if stage_dir is not None:
-                payload_arg = stage_dir / "payload"
                 base_arg = stage_dir / "base_128m.img.gz"
                 pb_arg = stage_dir / "pb"
-                _stage_copy_tree(PAYLOAD_DIR, payload_arg)
                 shutil.copyfile(LVM_BASE_GZ, base_arg)
                 _stage_copy_tree(LVM_PB_DIR, pb_arg)
             else:
-                payload_arg, base_arg, pb_arg = PAYLOAD_DIR, LVM_BASE_GZ, LVM_PB_DIR
+                base_arg, pb_arg = LVM_BASE_GZ, LVM_PB_DIR
             args = [
                 "make-lvm",
                 "--device", str(device.get("node") or ""),
                 "--base", str(base_arg),
                 "--pb-dir", str(pb_arg),
-                "--payload-dir", str(payload_arg),
                 "--work-dir", str(priv_work),
                 "--confirm-phrase", CONFIRM_PHRASE,
                 "--progress-file", str(progress_file),
                 "--result-file", str(result_file),
             ]
+            if mode == "atom":
+                atom_arg = (stage_dir / "atom") if stage_dir is not None else ATOM_DIR
+                if stage_dir is not None:
+                    _stage_copy_tree(ATOM_DIR, atom_arg)
+                args += ["--atom-dir", str(atom_arg)]
+            else:
+                payload_arg = (stage_dir / "payload") if stage_dir is not None else PAYLOAD_DIR
+                if stage_dir is not None:
+                    _stage_copy_tree(PAYLOAD_DIR, payload_arg)
+                args += ["--payload-dir", str(payload_arg)]
         else:
             if stage_dir is not None:
                 payload_arg = stage_dir / "payload"
@@ -313,10 +335,11 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
         with JOB_LOCK:
             JOB["stage"] = "precheck"
             JOB["mode"] = mode
-            JOB["message"] = ("正在打包 LVM 离线镜像并准备管理员授权…" if mode == "lvm"
-                              else "正在校验负载与准备管理员授权…")
-            JOB["logs"].append(f"{time.strftime('%H:%M:%S')}  [" + ("300.12 LVM" if mode == "lvm" else "N-2 旧固件") +
-                               f"] 开始制作 {device.get('name')}（{device.get('id')}），请在弹出的授权窗口允许")
+            label = {"lvm": "300.12 LVM", "atom": "阿童木 300.12 补丁盘"}.get(mode, "N-2 旧固件")
+            JOB["message"] = ("正在打包补丁负载并准备管理员授权…" if mode == "atom" else
+                              ("正在打包 LVM 离线镜像并准备管理员授权…" if mode == "lvm"
+                               else "正在校验负载与准备管理员授权…"))
+            JOB["logs"].append(f"{time.strftime('%H:%M:%S')}  [{label}] 开始制作 {device.get('name')}（{device.get('id')}），请在弹出的授权窗口允许")
         rc, message = usb_core.run_privileged_helper(args, timeout=1800)
         result = None
         if result_file.exists():
@@ -341,8 +364,9 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
             with JOB_LOCK:
                 JOB.update(state="done", stage="done", message=result.get("message") or "制作完成",
                            result=result, error="", finished_at=time.time())
-            if mode == "lvm":
-                _append_log("制作完成：LVM 镜像 " + str(result.get("image_bytes")) + " 字节（负载 " +
+            if mode in ("lvm", "atom"):
+                _append_log(("制作完成：阿童木 300.12 补丁盘" if mode == "atom" else "制作完成：LVM 镜像") +
+                            " " + str(result.get("image_bytes")) + " 字节（负载 " +
                             str(result.get("payload_bytes")) + " 字节），回读校验 " +
                             ("通过" if result.get("readback_ok") else "未知"))
             else:
@@ -366,7 +390,9 @@ def _run_make_job(device: dict, job_id: str, workdir: Path, mode: str = "n2"):
 
 
 def start_make(device_id: str, mode: str = "n2"):
-    mode = "lvm" if str(mode).lower() == "lvm" else "n2"
+    mode = str(mode).lower()
+    if mode not in ("lvm", "atom"):
+        mode = "n2"
     with JOB_LOCK:
         if JOB["state"] == "running":
             return False, "已有制作任务正在进行，请等待完成"
@@ -377,10 +403,14 @@ def start_make(device_id: str, mode: str = "n2"):
         li = lvm_info(info.get("bytes") or 0)
         if not li.get("ok"):
             return False, li.get("error") or "LVM 模式资产不完整"
+    elif mode == "atom":
+        ai = atom_info()
+        if not ai.get("ok"):
+            return False, ai.get("error") or "阿童木 300.12 资产不完整"
     else:
         if not N2_PAYLOAD.is_file() or N2_PAYLOAD.stat().st_size != 512:
             return False, "缺少 n2_payload.bin 或长度不是 512 字节"
-    devices, err = list_devices(info["bytes"])
+    devices, err = list_devices(info["bytes"], mode)
     if err:
         return False, err
     device = next((d for d in devices if d["id"] == device_id), None)
@@ -566,6 +596,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
   <div class="tabs">
     <button class="tab on" id="tabN2" type="button"><b>旧固件 · 2026.26.200.11</b><span>N-2 扇区方式 · U 盘做成 FAT32 安装盘（已验证）</span></button>
     <button class="tab" id="tabLvm" type="button"><b>新固件 · 2026.26.300.12</b><span>LVM 触发方式 · 整盘镜像（先装 PlaidBox 再装全部功能）</span></button>
+    <button class="tab" id="tabAtom" type="button"><b>阿童木 · 300.12 补丁盘</b><span>75 条功能补丁 · 逐点校验 + 失败自动回滚 · 小 U 盘即可</span></button>
   </div>
 
   <div class="grid">
@@ -634,6 +665,41 @@ PAGE_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
       </div>
+
+      <div class="panel" id="panelAtom">
+        <div class="card" id="atomCard">
+          <h2>开始制作（阿童木 · 2026.26.300.12 补丁盘）</h2>
+          <div class="warnbox">
+            参考 <b>aa8673045-lang/tesla-infoz-30012-revive</b> 的刷入方式：把 cos003 移植的 <b>75 条 300.12 功能补丁</b>（自动换挡 / TLSSC / 摄像头 / 剧场视频 / 召唤 1000m / 副驾出风）固化为离线 U 盘。<br>
+            ① 复用已验证的 300.12 LVM 触发链，整盘写入约 <span id="atomNeed">…</span> 镜像（不用 167MB 核心包，小 U 盘即可）；<br>
+            ② 车机端先<b>全量 od 逐条校验</b>，任一不符整批中止；逐条 dd 写入并<b>立刻回读</b>，失败当场逆序回滚；<br>
+            ③ 全通过才 bind 挂载 4 个库并重启 qtcar 三服务，同时写入配套 sdv 与哨兵录像标志。<br>
+            U 盘原有分区和文件<b>全部消失</b>，制作需管理员授权。
+          </div>
+          <label class="check" id="atomConfirmWrap">
+            <input type="checkbox" id="atomConfirmChk">
+            <span>我确认已选中的 U 盘里没有需要保留的数据，同意整盘清空并写入阿童木 300.12 补丁盘</span>
+          </label>
+          <button class="btn primary" id="atomMakeBtn" disabled>开始制作（阿童木 300.12 补丁盘）</button>
+          <div id="atomProgressWrap" class="progress" style="display:none">
+            <div class="stages" id="atomStages"></div>
+            <div class="msg" id="atomStageMsg"></div>
+            <div class="msg" id="atomElapsed" style="color:var(--muted)"></div>
+            <pre class="log" id="atomLogBox"></pre>
+          </div>
+          <div id="atomResultWrap"></div>
+          <div class="inspect">
+            <button class="btn small" id="atomInspectBtn">读取车机刷入结果</button>
+            <button class="btn small" id="atomVerifyBtn">校验 U 盘镜像</button>
+            <div id="atomInspectWrap"></div>
+            <div id="atomVerifyWrap"></div>
+          </div>
+          <div class="support-box">
+            <b>车机上怎么用（300.12）：</b>P 档驻车、屏幕亮着 → 把这支 U 盘<b>插上保持插着</b> → 等 1~2 分钟自动刷入 → 拔下插回电脑，点「读取车机刷入结果」看日志，出现 <code>ATOM30012_OK 75/75</code> 即全部回读一致。<br>
+            <b>仅适配</b> 2026.26.300.12（B_66030）；跳过 ota-hide 与有 AP 风险的 fsd-control。写入前自动备份 <code>/home/tesla/car-menu/*.bak.*</code>。
+          </div>
+        </div>
+      </div>
     </div>
 
     <div>
@@ -666,6 +732,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
         <div class="kv"><span>负载文件数 / 大小</span><b id="kvPayload">-</b></div>
         <div class="kv"><span>负载清单生成时间</span><b id="kvBuilt">-</b></div>
         <div class="kv"><span>300.12 LVM 模式</span><b id="kvLvm">-</b></div>
+        <div class="kv"><span>阿童木 300.12 补丁盘</span><b id="kvAtom">-</b></div>
       </div>
     </div>
   </div>
@@ -695,12 +762,24 @@ const LVM_STAGES = [
   ["eject", "弹出 U 盘"],
   ["done", "完成"]
 ];
+const ATOM_STAGES = [
+  ["payload", "打包 75 条补丁"],
+  ["image", "组装 LVM 镜像"],
+  ["precheck", "复核 U 盘"],
+  ["write", "整盘写入 U 盘"],
+  ["verify", "回读校验"],
+  ["eject", "弹出 U 盘"],
+  ["done", "完成"]
+];
 const $ = (id) => document.getElementById(id);
 let selected = null;
 let devices = [];
 let payload = null;
 let lvm = null;
 let lvmOk = false;
+let atom = null;
+let atomOk = false;
+let curMode = "n2";
 let jobState = "idle";
 let busy = false;
 let lastKey = "";
@@ -754,6 +833,7 @@ function updateMakeBtn() {
   const can = selected && devices.some(d => d.id === selected && d.can_make) && !busy;
   $("makeBtn").disabled = !(can && $("confirmChk").checked);
   $("lvmMakeBtn").disabled = !(can && $("lvmConfirmChk").checked && lvmOk);
+  $("atomMakeBtn").disabled = !(can && $("atomConfirmChk").checked && atomOk);
   $("inspectBtn").disabled = !(selected && !busy);
   $("verifyBtn").disabled = !(selected && !busy);
 }
@@ -781,35 +861,38 @@ function renderStages(stage, state) {
   renderStageList("stages", STAGES, stage, state);
 }
 
-function renderJobLvm(job) {
-  if (job.state !== "idle") $("lvmProgressWrap").style.display = "block";
+function renderJobLvmMode(job, m) {
+  const P = (s) => $(m + s);
+  const stages = m === "atom" ? ATOM_STAGES : LVM_STAGES;
+  const isAtom = m === "atom";
+  if (job.state !== "idle") P("ProgressWrap").style.display = "block";
   if (job.state === "running") {
-    renderStageList("lvmStages", LVM_STAGES, job.stage, "running");
-    $("lvmStageMsg").textContent = job.message || "制作中…";
-    $("lvmElapsed").textContent = "已用时 " + (job.elapsed || 0) + " 秒 · 正在处理 U 盘，请勿拔盘、不要关闭授权窗口";
-    $("lvmLogBox").textContent = jobLogs(job).join("\n");
-    $("lvmLogBox").scrollTop = $("lvmLogBox").scrollHeight;
-    $("lvmResultWrap").innerHTML = "";
-    $("lvmMakeBtn").disabled = true;
+    renderStageList(m + "Stages", stages, job.stage, "running");
+    P("StageMsg").textContent = job.message || "制作中…";
+    P("Elapsed").textContent = "已用时 " + (job.elapsed || 0) + " 秒 · 正在处理 U 盘，请勿拔盘、不要关闭授权窗口";
+    P("LogBox").textContent = jobLogs(job).join("\n");
+    P("LogBox").scrollTop = P("LogBox").scrollHeight;
+    P("ResultWrap").innerHTML = "";
+    P("MakeBtn").disabled = true;
     $("refreshBtn").disabled = true;
     document.querySelectorAll(".dev").forEach(e => e.classList.add("dis"));
     return;
   }
   $("refreshBtn").disabled = false;
   if (job.state === "done" && job.result) {
-    renderStageList("lvmStages", LVM_STAGES, "done", "done");
-    $("lvmStageMsg").textContent = "制作完成";
-    $("lvmElapsed").textContent = "用时 " + (job.elapsed || 0) + " 秒";
-    $("lvmLogBox").textContent = jobLogs(job).join("\n");
+    renderStageList(m + "Stages", stages, "done", "done");
+    P("StageMsg").textContent = "制作完成";
+    P("Elapsed").textContent = "用时 " + (job.elapsed || 0) + " 秒";
+    P("LogBox").textContent = jobLogs(job).join("\n");
     const r = job.result;
-    const wrap = $("lvmResultWrap");
+    const wrap = P("ResultWrap");
     wrap.innerHTML = "";
     const box = el("div", "okbox");
-    box.innerHTML = "<b>✓ 2026.26.300.12 LVM 离线安装盘制作完成（已回读校验）</b><br>" +
-      "整盘镜像 " + ((r.image_bytes || 0) / 1048576).toFixed(0) + " MB（PV 基底 128MB + 离线负载 " + ((r.payload_bytes || 0) / 1048576).toFixed(0) + " MB）<br>" +
+    box.innerHTML = "<b>✓ " + (isAtom ? "阿童木 300.12 补丁盘（75 条）" : "2026.26.300.12 LVM 离线安装盘") + "制作完成（已回读校验）</b><br>" +
+      "整盘镜像 " + ((r.image_bytes || 0) / 1048576).toFixed(0) + " MB（PV 基底 128MB + 离线负载 " + ((r.payload_bytes || 0) / 1048576).toFixed(2) + " MB）<br>" +
       "负载落点：LBA " + (r.payload_lba ?? "-") + " · 状态扇区 LBA " + (r.status_lba ?? "-") + " · 日志 LBA " + (r.log_lba ?? "-") + "<br>" +
       "镜像 SHA-256：" + String(r.image_sha256 || "").slice(0, 16) + "…（回读一致）<br><br>" +
-      "<b>下一步：</b>拔下 U 盘 → 车机 P 档驻车、屏幕亮着 → 直接插上 U 盘（不用拔出）→ 等 1~2 分钟自动安装（屏幕会弹 PlaidBox 安装进度）→ 装完拔下 U 盘插回电脑，点下面「读取车机安装结果」看日志。";
+      "<b>下一步：</b>拔下 U 盘 → 车机 P 档驻车、屏幕亮着 → 直接插上 U 盘（不用拔出）→ 等 1~2 分钟自动" + (isAtom ? "刷入（日志出现 ATOM30012_OK 75/75 即成功）" : "安装（屏幕会弹 PlaidBox 安装进度）") + " → 拔下 U 盘插回电脑，点「读取车机" + (isAtom ? "刷入" : "安装") + "结果」看日志。";
     wrap.appendChild(box);
     const row = el("div", "row");
     row.style.marginTop = "10px";
@@ -827,14 +910,14 @@ function renderJobLvm(job) {
     return;
   }
   if (job.state === "error") {
-    renderStageList("lvmStages", LVM_STAGES, job.stage, "error");
-    $("lvmStageMsg").textContent = "制作失败";
-    $("lvmElapsed").textContent = "用时 " + (job.elapsed || 0) + " 秒";
-    $("lvmLogBox").textContent = jobLogs(job).join("\n");
-    $("lvmResultWrap").innerHTML = "";
+    renderStageList(m + "Stages", stages, job.stage, "error");
+    P("StageMsg").textContent = "制作失败";
+    P("Elapsed").textContent = "用时 " + (job.elapsed || 0) + " 秒";
+    P("LogBox").textContent = jobLogs(job).join("\n");
+    P("ResultWrap").innerHTML = "";
     const box = el("div", "errbox");
     box.textContent = "制作失败：" + (job.error || "未知错误") + "\n重新插拔 U 盘后点「刷新」再试一次。";
-    $("lvmResultWrap").appendChild(box);
+    P("ResultWrap").appendChild(box);
     return;
   }
 }
@@ -842,8 +925,8 @@ function renderJobLvm(job) {
 function renderJob(job) {
   jobState = job.state;
   busy = job.state === "running";
-  if (job.mode === "lvm") {
-    renderJobLvm(job);
+  if (job.mode === "lvm" || job.mode === "atom") {
+    renderJobLvmMode(job, job.mode);
     updateMakeBtn();
     return;
   }
@@ -907,7 +990,7 @@ function renderJob(job) {
 
 async function fetchState() {
   try {
-    const s = await fetch("/api/state").then(r => r.json());
+    const s = await fetch("/api/state?mode=" + curMode).then(r => r.json());
     payload = s.payload;
     $("kvPlat").textContent = s.platform || "-";
     $("kvElev").textContent = s.elevation || "-";
@@ -918,6 +1001,10 @@ async function fetchState() {
     lvmOk = !!lvm.ok;
     $("lvmNeed").textContent = lvm.ok ? lvm.need_human : "?";
     $("kvLvm").textContent = lvm.ok ? ("可用 · 镜像约 " + lvm.need_human) : (lvm.error || "不可用");
+    atom = s.atom || {ok: false};
+    atomOk = !!atom.ok;
+    $("atomNeed").textContent = atom.ok ? atom.need_human : "?";
+    $("kvAtom").textContent = atom.ok ? ("可用 · 75 条补丁 · 镜像约 " + atom.need_human) : (atom.error || "不可用");
     $("platInfo").textContent = "本机：" + (s.platform || "") + " · " + (s.elevation || "");
     const key = JSON.stringify(s.devices.map(d => [d.id, d.size_bytes, d.mounted, d.can_make]));
     if (key !== lastKey) {
@@ -935,16 +1022,62 @@ async function fetchState() {
 }
 
 function setMode(m) {
-  $("tabN2").classList.toggle("on", m === "n2");
-  $("tabLvm").classList.toggle("on", m === "lvm");
-  $("panelN2").classList.toggle("on", m === "n2");
-  $("panelLvm").classList.toggle("on", m === "lvm");
+  curMode = m;
+  ["N2", "Lvm", "Atom"].forEach(k => {
+    $("tab" + k).classList.toggle("on", m === k.toLowerCase());
+    $("panel" + k).classList.toggle("on", m === k.toLowerCase());
+  });
+  lastKey = "";
+  fetchState();
 }
 $("tabN2").onclick = () => setMode("n2");
 $("tabLvm").onclick = () => setMode("lvm");
+$("tabAtom").onclick = () => setMode("atom");
 $("refreshBtn").onclick = () => { lastKey = ""; fetchState(); };
 $("confirmChk").onchange = updateMakeBtn;
 $("lvmConfirmChk").onchange = updateMakeBtn;
+$("atomConfirmChk").onchange = updateMakeBtn;
+$("atomMakeBtn").onclick = async () => {
+  if (!selected) return;
+  const dev = devices.find(d => d.id === selected);
+  if (!dev) return;
+  if (!confirm("即将把整盘清空写入「阿童木 300.12 补丁盘」：\n" + dev.name + "（" + dev.size_human + "，" + dev.id + "）\n\n确定继续制作吗？")) return;
+  $("atomMakeBtn").disabled = true;
+  try {
+    const res = await fetch("/api/make", { method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ device_id: selected, mode: "atom", confirm: true, phrase: "FORMAT-USB" }) }).then(r => r.json());
+    if (!res.ok) { alert("无法开始：" + (res.error || "")); }
+  } catch (e) { alert("请求失败：" + e); }
+  fetchState();
+};
+async function atomRead(kind) {
+  if (!selected) return;
+  const w = $(kind === "inspect" ? "atomInspectWrap" : "atomVerifyWrap");
+  w.innerHTML = "";
+  w.appendChild(el("div", "msg", "正在读取 U 盘（可能弹出管理员授权）…"));
+  try {
+    const res = await fetch("/api/" + (kind === "inspect" ? "inspect" : "verify-lvm"), {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ device_id: selected }) }).then(r => r.json());
+    w.innerHTML = "";
+    if (!res.ok) { w.appendChild(el("div", "errbox", "失败：" + (res.error || "未知错误"))); return; }
+    if (kind === "inspect") {
+      const st = String(res.status || "").trim(), lg = String(res.log || "").trim();
+      if (!st && !lg) { w.appendChild(el("div", "msg", "这支 U 盘上还没有车机刷入记录：先在车机插入刷入，再插回电脑读取。")); return; }
+      if (st) { const b = el("div", "okbox"); b.style.whiteSpace = "pre-wrap"; b.textContent = st; w.appendChild(b); }
+      if (lg) { const pre = el("pre", "log", lg); pre.style.maxHeight = "260px"; w.appendChild(pre); }
+    } else {
+      const b = el("div", (res.triggered && /ATOM30012_OK/.test(res.log || "")) ? "okbox" : "warnbox");
+      b.style.whiteSpace = "pre-wrap";
+      b.textContent = String(res.verdict || "");
+      w.appendChild(b);
+      const lg = String(res.log || "").trim();
+      if (lg) { const pre = el("pre", "log", lg); pre.style.maxHeight = "260px"; w.appendChild(pre); }
+    }
+  } catch (e) { w.innerHTML = ""; w.appendChild(el("div", "errbox", "失败：" + e)); }
+}
+$("atomInspectBtn").onclick = () => atomRead("inspect");
+$("atomVerifyBtn").onclick = () => atomRead("verify");
 $("lvmMakeBtn").onclick = async () => {
   if (!selected) return;
   const dev = devices.find(d => d.id === selected);
@@ -1108,8 +1241,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, PAGE_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/api/state":
+            mode = (urlparse(self.path).query or "").split("mode=", 1)[-1].split("&", 1)[0] if "mode=" in (urlparse(self.path).query or "") else ""
             info = payload_info()
-            devices, err = list_devices(info.get("bytes") or 0)
+            devices, err = list_devices(info.get("bytes") or 0, mode)
             self._json({
                 "ok": True,
                 "platform": usb_core.platform_label(),
@@ -1118,6 +1252,7 @@ class Handler(BaseHTTPRequestHandler):
                 "device_error": err,
                 "payload": info,
                 "lvm": lvm_info(info.get("bytes") or 0),
+                "atom": atom_info(),
                 "job": snapshot(),
             })
             return
