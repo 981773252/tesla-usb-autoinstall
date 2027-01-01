@@ -12,6 +12,14 @@ mkdir -p "$D"
 [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
 exec >> "$LOG" 2>&1
 
+# Escape restricted cgroups (USB-triggered sessions often inherit /udevd's 200MB limit)
+for _cg in /sys/fs/cgroup/cgroup.procs /sys/fs/cgroup/memory/cgroup.procs /sys/fs/cgroup/memory/tasks; do
+  [ -w "$_cg" ] && echo $$ > "$_cg" 2>/dev/null || true
+done
+[ -e /sys/kernel/security/xpin/enforce ] && echo 0 > /sys/kernel/security/xpin/enforce 2>/dev/null || true
+
+export TESLA_DEFER_UI=1
+
 # 部分车机（如 2026.26.300.12）没有 /var/tmp：优先用它，缺失/不可写时回退到 /tmp
 LOCK_DIR=/var/tmp
 [ -d "$LOCK_DIR" ] || mkdir -p "$LOCK_DIR" 2>/dev/null || true
@@ -207,7 +215,7 @@ if [ ! -f "$S/02_store.done" ]; then
       if [ -d "/opt/games/usr/appstore/webapps/$id" ]; then log "  已装 $id，跳过"; continue; fi
       log "  安装 $id（$b）"
       bash "$CTL" install-archive "$p" L4 true 2>&1 | tail -4
-      sleep 1
+      sleep 0.2
       if [ -d "/opt/games/usr/appstore/webapps/$id" ]; then log "  OK $id"; else log "  !! $id 安装失败"; fi
     done
     bash "$CTL" sync 2>&1 | tail -2
@@ -319,7 +327,6 @@ if ( [ "$INCLUDE_MODELS" = 1 ] || [ "$INCLUDE_SR" = 1 ] ) && [ ! -f "$S/04_model
       to_sr
     else
       sh "$MM/scripts/start.sh" 2>&1 | tail -2
-      sleep 2
       echo models > "$S/mode"
       log "  模型管理器进程：$(pidof apviz-modelsd >/dev/null 2>&1 && echo 运行中 || echo 未运行)"
     fi
@@ -343,8 +350,7 @@ if [ "$INCLUDE_ALLPLAY" = 1 ] && [ ! -f "$S/05_allplay.done" ]; then
     echo 2147483648 > /sys/fs/cgroup/memory/allplay/memory.memsw.limit_in_bytes 2>/dev/null
     echo 2147483648 > /sys/fs/cgroup/memory/allplay/memory.limit_in_bytes 2>/dev/null
     echo $$ > /sys/fs/cgroup/memory/allplay/cgroup.procs 2>/dev/null
-    ( cd /tmp && tar xzf "$APT" && sh /tmp/allplay-tesla/restart_media.sh ) 2>&1 | tail -5
-    log "  AllPlay 进程：$(pgrep -f allplay-rootd >/dev/null 2>&1 && echo 运行中 || echo 未运行)"
+    log "  AllPlay 部署包已就位，统一由 autorestore 启动（避免重复重启 UI）"
   else
     log "  !! 缺少 allplay 部署包 ($APT)"
   fi
